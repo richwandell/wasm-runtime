@@ -6,11 +6,13 @@
 pub(super) enum Reg {
     Rax = 0,
     Rcx = 1,
+    Rdx = 2,
 }
 
 /// Condition codes, as used in the second byte of `jcc` and `setcc`.
 #[derive(Clone, Copy)]
 pub(super) enum Cond {
+    Overflow = 0x0,
     Below = 0x2,
     AboveEqual = 0x3,
     Equal = 0x4,
@@ -39,7 +41,7 @@ impl Asm {
     }
 
     /// REX.W selects 64 bit operands.
-    fn width(&mut self, wide: bool) {
+    pub(super) fn width(&mut self, wide: bool) {
         if wide {
             self.code.push(0x48);
         }

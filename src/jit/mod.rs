@@ -3,7 +3,7 @@
 //! allocation or optimisation.
 //!
 //! Integer arithmetic, control flow, calls, globals, loads and stores are
-//! handled so far. A function is compiled if all of its ops are supported;
+//! handled so far (of the bit counting ops, only `clz`). A function is compiled if all of its ops are supported;
 //! everything else stays in the interpreter.
 //!
 //! Compiled functions call each other directly. For any other call (to an
@@ -36,6 +36,8 @@ const EXHAUSTED: u32 = 2;
 const OUT_OF_BOUNDS: u32 = 3;
 /// Not a trap: compiled code has suspended to have a call made.
 const CALL_OUT: u32 = 4;
+const DIVIDE_BY_ZERO: u32 = 5;
+const INTEGER_OVERFLOW: u32 = 6;
 
 const DIRECT: u32 = 0;
 const INDIRECT: u32 = 1;
@@ -273,6 +275,8 @@ impl Context {
             0 => Ok(Exit::Returned),
             UNREACHABLE => Err(Trap::Unreachable),
             OUT_OF_BOUNDS => Err(Trap::MemoryOutOfBounds),
+            DIVIDE_BY_ZERO => Err(Trap::IntegerDivideByZero),
+            INTEGER_OVERFLOW => Err(Trap::IntegerOverflow),
             CALL_OUT => {
                 let env = &self.env;
                 let target = if env.kind == DIRECT {
@@ -387,8 +391,8 @@ struct Translator {
     /// Jumps to another op, by op index.
     jumps: Vec<(usize, u32)>,
     returns: Vec<usize>,
-    exhausted: Vec<usize>,
-    out_of_bounds: Vec<usize>,
+    /// Jumps taken to trap, with the status to return.
+    traps: Vec<(usize, u32)>,
     /// Jumps that leave the function with `eax` already holding a status.
     exits: Vec<usize>,
 }
@@ -404,8 +408,7 @@ fn translate(f: &CompiledFunc) -> Option<Body> {
         suspends: vec![],
         jumps: vec![],
         returns: vec![],
-        exhausted: vec![],
-        out_of_bounds: vec![],
+        traps: vec![],
         exits: vec![],
     };
 
@@ -413,11 +416,11 @@ fn translate(f: &CompiledFunc) -> Option<Body> {
     t.asm.bytes(&[0x53, 0x48, 0x89, 0xFB]);
     // sub r14, 1; js exhausted
     t.asm.bytes(&[0x49, 0x83, 0xEE, 0x01]);
-    t.exhausted.push(t.asm.jump_if(Cond::Sign));
+    t.trap_if(Cond::Sign, EXHAUSTED);
     // lea rax, [rbx + frame]; cmp rax, [r15 + values_end]; ja exhausted
     t.asm.slot_op(true, &[0x8D], Reg::Rax, f.frame_size as u32);
     t.asm.bytes(&[0x49, 0x3B, 0x47, ENV_VALUES_END]);
-    t.exhausted.push(t.asm.jump_if(Cond::Above));
+    t.trap_if(Cond::Above, EXHAUSTED);
     if f.locals > 0 {
         t.asm.bytes(&[0x31, 0xC0]); // xor eax, eax
         for local in f.params..f.params + f.locals {
@@ -436,23 +439,25 @@ fn translate(f: &CompiledFunc) -> Option<Body> {
     t.asm.bytes(&[0x49, 0x83, 0xC6, 0x01, 0x31, 0xC0]);
     let exit = t.asm.here();
     t.asm.bytes(&[0x5B, 0xC3]); // pop rbx; ret
-    let exhausted = t.asm.here();
-    t.asm.bytes(&[0xB8]); // mov eax, imm32
-    t.asm.bytes(&EXHAUSTED.to_le_bytes());
-    t.exits.push(t.asm.jump());
-    let out_of_bounds = t.asm.here();
-    t.asm.bytes(&[0xB8]); // mov eax, imm32
-    t.asm.bytes(&OUT_OF_BOUNDS.to_le_bytes());
-    t.exits.push(t.asm.jump());
-
-    for hole in t.out_of_bounds {
-        t.asm.patch(hole, out_of_bounds);
+    // One stub for each kind of trap the function can raise.
+    let mut stubs = HashMap::new();
+    for (hole, status) in std::mem::take(&mut t.traps) {
+        let stub = match stubs.get(&status) {
+            Some(&stub) => stub,
+            None => {
+                let stub = t.asm.here();
+                t.asm.bytes(&[0xB8]); // mov eax, imm32
+                t.asm.bytes(&status.to_le_bytes());
+                t.exits.push(t.asm.jump());
+                stubs.insert(status, stub);
+                stub
+            }
+        };
+        t.asm.patch(hole, stub);
     }
+
     for hole in t.returns {
         t.asm.patch(hole, ok);
-    }
-    for hole in t.exhausted {
-        t.asm.patch(hole, exhausted);
     }
     for hole in t.exits {
         t.asm.patch(hole, exit);
@@ -554,6 +559,68 @@ impl Translator {
         }
     }
 
+    fn trap_if(&mut self, cond: Cond, status: u32) {
+        let hole = self.asm.jump_if(cond);
+        self.traps.push((hole, status));
+    }
+
+    /// `div` and `rem`. x86 faults both on division by zero and on the one
+    /// signed case that overflows, so both are checked for first.
+    fn divide(&mut self, wide: bool, signed: bool, remainder: bool, dst: u32, a: u32, b: u32) {
+        self.asm.load(wide, Reg::Rax, a);
+        self.asm.load(wide, Reg::Rcx, b);
+        self.asm.width(wide);
+        self.asm.bytes(&[0x85, 0xC9]); // test ecx, ecx
+        self.trap_if(Cond::Equal, DIVIDE_BY_ZERO);
+
+        // Dividing by -1 is where the overflow happens: `MIN / -1` traps, and
+        // every remainder is 0.
+        let mut done = None;
+        if signed {
+            self.asm.width(wide);
+            self.asm.bytes(&[0x83, 0xF9, 0xFF]); // cmp ecx, -1
+            let ordinary = self.asm.jump_if(Cond::NotEqual);
+            if remainder {
+                self.asm.bytes(&[0x31, 0xD2]); // xor edx, edx
+                done = Some(self.asm.jump());
+            } else {
+                self.asm.width(wide);
+                self.asm.bytes(&[0x83, 0xF8, 0x01]); // cmp eax, 1: overflows only for MIN
+                self.trap_if(Cond::Overflow, INTEGER_OVERFLOW);
+            }
+            let here = self.asm.here();
+            self.asm.patch(ordinary, here);
+            self.asm.width(wide);
+            self.asm.bytes(&[0x99]); // cdq / cqo
+            self.asm.width(wide);
+            self.asm.bytes(&[0xF7, 0xF9]); // idiv ecx
+        } else {
+            self.asm.bytes(&[0x31, 0xD2]); // xor edx, edx
+            self.asm.width(wide);
+            self.asm.bytes(&[0xF7, 0xF1]); // div ecx
+        }
+        if let Some(hole) = done {
+            let here = self.asm.here();
+            self.asm.patch(hole, here);
+        }
+        self.asm.store(dst, if remainder { Reg::Rdx } else { Reg::Rax });
+    }
+
+    /// `bsr` gives the index of the highest set bit, but nothing for zero, which
+    /// is given -1 so that the subtraction yields the width.
+    fn leading_zeros(&mut self, wide: bool, dst: u32, a: u32) {
+        self.asm.slot_op(wide, &[0x0F, 0xBD], Reg::Rax, a); // bsr
+        self.asm.width(wide);
+        self.asm.bytes(&[0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF]); // mov ecx, -1
+        self.asm.width(wide);
+        self.asm.bytes(&[0x0F, 0x44, 0xC1]); // cmovz eax, ecx
+        self.asm.bytes(&[0xB9]); // mov ecx, width - 1
+        self.asm.bytes(&(if wide { 63u32 } else { 31 }).to_le_bytes());
+        self.asm.width(wide);
+        self.asm.bytes(&[0x29, 0xC1]); // sub ecx, eax
+        self.asm.store(dst, Reg::Rcx);
+    }
+
     /// Leaves the checked address of a `width` byte access in `rax`.
     fn address(&mut self, slot: u32, offset: u32, width: u8) {
         self.asm.load(false, Reg::Rax, slot);
@@ -562,8 +629,7 @@ impl Translator {
         self.asm.bytes(&[0x48, 0x01, 0xC8]); // add rax, rcx
         self.asm.bytes(&[0x48, 0x8D, 0x48, width]); // lea rcx, [rax + width]
         self.asm.bytes(&[0x4C, 0x39, 0xE9]); // cmp rcx, r13
-        let hole = self.asm.jump_if(Cond::Above);
-        self.out_of_bounds.push(hole);
+        self.trap_if(Cond::Above, OUT_OF_BOUNDS);
     }
 
     /// `instruction` moves from `[r12 + rax]` into `eax` or `rax`.
@@ -731,6 +797,17 @@ impl Translator {
             Op::I64And { dst, a, b } => self.binary(true, AND, dst, a, b),
             Op::I64Or { dst, a, b } => self.binary(true, OR, dst, a, b),
             Op::I64Xor { dst, a, b } => self.binary(true, XOR, dst, a, b),
+
+            Op::I32DivS { dst, a, b } => self.divide(false, true, false, dst, a, b),
+            Op::I32DivU { dst, a, b } => self.divide(false, false, false, dst, a, b),
+            Op::I32RemS { dst, a, b } => self.divide(false, true, true, dst, a, b),
+            Op::I32RemU { dst, a, b } => self.divide(false, false, true, dst, a, b),
+            Op::I64DivS { dst, a, b } => self.divide(true, true, false, dst, a, b),
+            Op::I64DivU { dst, a, b } => self.divide(true, false, false, dst, a, b),
+            Op::I64RemS { dst, a, b } => self.divide(true, true, true, dst, a, b),
+            Op::I64RemU { dst, a, b } => self.divide(true, false, true, dst, a, b),
+            Op::I32Clz { dst, a } => self.leading_zeros(false, dst, a),
+            Op::I64Clz { dst, a } => self.leading_zeros(true, dst, a),
 
             Op::I32Shl { dst, a, b } => self.shift(false, SHL, dst, a, b),
             Op::I32ShrU { dst, a, b } => self.shift(false, SHR, dst, a, b),

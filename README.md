@@ -35,7 +35,7 @@ Host functions are created with `Store::host_func` and made importable with
 
 `--jit` compiles functions to x86-64 machine code before running them. It only
 handles integer arithmetic, control flow, calls, globals, loads and stores so
-far, so functions that use floating point maths, division and so on are still
+far, so functions that use floating point maths, bulk memory and so on are still
 interpreted. Compiled and interpreted functions can call each other.
 
 ```sh
@@ -87,7 +87,8 @@ Set `WASM_JIT=1` to run them with the JIT enabled.
     * [x] integer arithmetic, control flow, `br_table`
     * [x] globals, loads and stores
     * [x] direct, indirect and host calls
-    * [ ] division, bit counting, floats, bulk memory, `memory.grow`
+    * [x] division, `clz`
+    * [ ] `ctz`, `popcnt`, floats, bulk memory, `memory.grow`
 
 # build.sh
 
