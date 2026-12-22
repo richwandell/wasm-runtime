@@ -1,6 +1,6 @@
 //! A baseline compiler from `Op`s to x86-64. Each op becomes a few instructions
-//! that work directly on the frame slots in memory; there is no register
-//! allocation or optimisation.
+//! that work on the frame slots in memory. The only optimisation is that a
+//! function's most used locals are kept in registers.
 //!
 //! Every op is handled. A function is left to the interpreter only if its frame
 //! is very large, or the CPU lacks SSE4.1 or POPCNT and the function needs it.
@@ -470,8 +470,57 @@ struct Translator<'a> {
     exits: Vec<usize>,
 }
 
+/// The ops `op` can jump to.
+fn targets(op: &Op) -> Vec<u32> {
+    match op {
+        Op::Jump(t) => vec![*t],
+        Op::JumpIfZero { target, .. } | Op::JumpIfNonZero { target, .. } => vec![*target],
+        Op::Br(b) | Op::BrIf { branch: b, .. } => vec![b.target],
+        Op::BrTable { table, .. } => table.iter().map(|b| b.target).collect(),
+        _ => vec![],
+    }
+}
+
+/// A guess at how often each op runs: ten times more for each loop around it,
+/// a loop being the span of a backwards jump.
+fn weights(ops: &[Op]) -> Vec<u64> {
+    let mut depth = vec![0u32; ops.len()];
+    for (i, op) in ops.iter().enumerate() {
+        for target in targets(op) {
+            if target as usize <= i {
+                depth[target as usize..=i].iter_mut().for_each(|d| *d += 1);
+            }
+        }
+    }
+    depth.into_iter().map(|d| 10u64.pow(d.min(6))).collect()
+}
+
 /// `None` if the function uses something unsupported.
+///
+/// Translates twice: once to count how the slots are used, and again with the
+/// busiest locals in registers.
 fn translate(f: &CompiledFunc, runtime_ops: &mut Vec<Op>) -> Option<Body> {
+    let weights = weights(&f.ops);
+    let before = runtime_ops.len();
+    let (_, uses) = emit(f, runtime_ops, &weights, vec![])?;
+    runtime_ops.truncate(before);
+
+    let mut locals: Vec<(u64, u32)> = (0..(f.params + f.locals) as u32)
+        .filter_map(|slot| uses.get(&slot).map(|&n| (n, slot)))
+        // Fewer uses would not repay saving and restoring around calls.
+        .filter(|&(n, _)| n > 2)
+        .collect();
+    locals.sort_by_key(|&(n, slot)| (std::cmp::Reverse(n), slot));
+    let pinned = locals.iter().zip(asm::PINNABLE).map(|(&(_, slot), r)| (slot, r)).collect();
+    emit(f, runtime_ops, &weights, pinned).map(|(body, _)| body)
+}
+
+fn emit(
+    f: &CompiledFunc,
+    runtime_ops: &mut Vec<Op>,
+    weights: &[u64],
+    pinned: Vec<(u32, u8)>,
+) -> Option<(Body, HashMap<u32, u64>)> {
     if f.frame_size > MAX_FRAME {
         return None;
     }
@@ -509,14 +558,20 @@ fn translate(f: &CompiledFunc, runtime_ops: &mut Vec<Op>) -> Option<Body> {
         }
     }
 
+    // Pinned only now: the code above sets up the frame in memory.
+    t.asm.pinned = pinned;
+    t.asm.reload_all();
+
     let mut starts = Vec::with_capacity(f.ops.len());
-    for op in &f.ops {
+    for (op, &weight) in f.ops.iter().zip(weights) {
+        t.asm.weight = weight;
         starts.push(t.asm.here());
         t.op(op, f.results)?;
     }
 
     // Normal exit: add r14, 1; xor eax, eax
     let ok = t.asm.here();
+    t.asm.spill_all(); // the results may be in registers
     t.asm.bytes(&[0x49, 0x83, 0xC6, 0x01, 0x31, 0xC0]);
     let exit = t.asm.here();
     t.asm.bytes(&[0x5B, 0xC3]); // pop rbx; ret
@@ -546,7 +601,8 @@ fn translate(f: &CompiledFunc, runtime_ops: &mut Vec<Op>) -> Option<Body> {
     for (hole, op) in t.jumps {
         t.asm.patch(hole, *starts.get(op as usize)?);
     }
-    Some(Body { code: t.asm.code, calls: t.calls, suspends: t.suspends })
+    let uses = std::mem::take(&mut t.asm.uses);
+    Some((Body { code: t.asm.code, calls: t.calls, suspends: t.suspends }, uses))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -820,6 +876,7 @@ impl Translator<'_> {
 
     /// Has the run loop do what compiled code cannot.
     fn runtime_op(&mut self, op: &Op) {
+        self.asm.spill_all();
         self.argument_address(0);
         self.asm.env_store_rdi(ENV_ARGS);
         self.asm.env_constant(ENV_KIND, RUNTIME);
@@ -828,6 +885,7 @@ impl Translator<'_> {
         let hole = self.asm.call();
         self.suspends.push(hole);
         self.check_status();
+        self.asm.reload_all();
     }
 
     /// `bsf` gives the index of the lowest set bit, but nothing for zero.
@@ -953,13 +1011,17 @@ impl Translator<'_> {
             }
             Op::BrTable { index, ref table } => self.branch_table(index, table),
             Op::Call { func, base } => {
+                self.asm.spill_all();
                 self.argument_address(base);
                 let hole = self.asm.call();
                 self.calls.push((hole, func));
                 self.check_status();
+                self.asm.reload_all();
             }
             Op::CallIndirect { type_index, table, index, base } => {
-                self.call_indirect(type_index, table, index, base)
+                self.asm.spill_all();
+                self.call_indirect(type_index, table, index, base);
+                self.asm.reload_all();
             }
             Op::Select { dst, a, b, cond } => {
                 self.asm.load(true, Reg::Rax, a);
@@ -987,8 +1049,17 @@ impl Translator<'_> {
             | Op::ElemDrop(_)
             | Op::RefFunc { .. } => self.runtime_op(op),
             Op::RefIsNull { dst, src } => self.equals_zero(true, dst, src),
-            Op::MemoryCopy { at } => self.memory_copy(at),
-            Op::MemoryFill { at } => self.memory_fill(at),
+            // These use `rsi` and `rdi`.
+            Op::MemoryCopy { at } => {
+                self.asm.spill_all();
+                self.memory_copy(at);
+                self.asm.reload_all();
+            }
+            Op::MemoryFill { at } => {
+                self.asm.spill_all();
+                self.memory_fill(at);
+                self.asm.reload_all();
+            }
             Op::GlobalGet { dst, global } => {
                 self.global_address(global);
                 self.asm.bytes(&[0x48, 0x8B, 0x00]); // mov rax, [rax]

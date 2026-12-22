@@ -87,7 +87,8 @@ Set `WASM_JIT=1` to run them with the JIT enabled.
     * [x] every instruction
     * [x] calls between compiled, interpreted and host functions
     * [x] indirect calls within an instance, without going back to the runtime
-    * [ ] register allocation
+    * [x] the busiest locals of each function kept in registers
+    * [ ] registers for stack values, chosen per loop
 
 # build.sh
 

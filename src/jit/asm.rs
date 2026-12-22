@@ -1,6 +1,16 @@
 //! Just enough x86-64 encoding for the baseline compiler. Every memory operand
 //! is a frame slot, `[rbx + slot * 8]`, or a field of the environment,
 //! `[r15 + offset]`.
+//!
+//! A slot can be *pinned* to a register. Every access goes through `slot_op`,
+//! which then uses the register instead, so the rest of the compiler need not
+//! know. The register is written back ("spilled") before anything that reads
+//! the frame or clobbers registers, and reloaded afterwards.
+
+use std::collections::HashMap;
+
+/// The registers slots can be pinned to: `rsi`, `rdi` and `r8` to `r11`.
+pub(super) const PINNABLE: [u8; 6] = [6, 7, 8, 9, 10, 11];
 
 #[derive(Clone, Copy)]
 pub(super) enum Reg {
@@ -42,9 +52,20 @@ impl Cond {
     }
 }
 
+/// Whether the other operand of `opcode` is an `xmm` register: marked by a
+/// prefix, except for `ucomiss`.
+fn is_sse(opcode: &[u8]) -> bool {
+    matches!(opcode, [0x66 | 0xF2 | 0xF3, ..] | [0x0F, 0x2E])
+}
+
 #[derive(Default)]
 pub(super) struct Asm {
     pub(super) code: Vec<u8>,
+    /// (slot, register). Ordered, so that the same input gives the same code.
+    pub(super) pinned: Vec<(u32, u8)>,
+    /// How often each slot has been accessed, counting `weight` each time.
+    pub(super) uses: HashMap<u32, u64>,
+    pub(super) weight: u64,
 }
 
 impl Asm {
@@ -63,12 +84,60 @@ impl Asm {
         }
     }
 
+    fn register(&mut self, slot: u32) -> Option<u8> {
+        *self.uses.entry(slot).or_insert(0) += self.weight;
+        self.pinned.iter().find(|&&(s, _)| s == slot).map(|&(_, r)| r)
+    }
+
+    /// The memory operand `[rbx + slot * 8]` with `reg` as the other one.
+    fn frame_operand(&mut self, reg: u8, slot: u32) {
+        self.code.push(0x80 | (reg & 7) << 3 | 3);
+        self.bytes(&(slot as i32 * 8).to_le_bytes());
+    }
+
     /// `opcode reg, [rbx + slot * 8]` (or the reverse, depending on opcode).
     pub(super) fn slot_op(&mut self, wide: bool, opcode: &[u8], reg: Reg, slot: u32) {
-        self.width(wide);
-        self.bytes(opcode);
-        self.code.push(0x80 | (reg as u8) << 3 | 3);
-        self.bytes(&(slot as i32 * 8).to_le_bytes());
+        match self.register(slot) {
+            // SSE instructions read the frame, so the register is written back
+            // for them. None of them write it.
+            Some(r) if !is_sse(opcode) => {
+                let rex = 0x40 | (wide as u8) << 3 | (r >= 8) as u8;
+                self.code.push(rex);
+                self.bytes(opcode);
+                self.code.push(0xC0 | (reg as u8) << 3 | (r & 7));
+            }
+            pinned => {
+                if let Some(r) = pinned {
+                    self.spill(slot, r);
+                }
+                self.width(wide);
+                self.bytes(opcode);
+                self.frame_operand(reg as u8, slot);
+            }
+        }
+    }
+
+    /// `mov [rbx + slot * 8], register`.
+    fn spill(&mut self, slot: u32, register: u8) {
+        self.code.push(0x48 | ((register >= 8) as u8) << 2);
+        self.code.push(0x89);
+        self.frame_operand(register, slot);
+    }
+
+    pub(super) fn spill_all(&mut self) {
+        for i in 0..self.pinned.len() {
+            let (slot, register) = self.pinned[i];
+            self.spill(slot, register);
+        }
+    }
+
+    pub(super) fn reload_all(&mut self) {
+        for i in 0..self.pinned.len() {
+            let (slot, register) = self.pinned[i];
+            self.code.push(0x48 | ((register >= 8) as u8) << 2);
+            self.code.push(0x8B);
+            self.frame_operand(register, slot);
+        }
     }
 
     pub(super) fn load(&mut self, wide: bool, reg: Reg, slot: u32) {
@@ -112,9 +181,19 @@ impl Asm {
 
     /// Flags for comparing the low 32 bits of a slot with zero.
     pub(super) fn test_slot(&mut self, slot: u32) {
-        self.bytes(&[0x83, 0xBB]);
-        self.bytes(&(slot as i32 * 8).to_le_bytes());
-        self.code.push(0);
+        match self.register(slot) {
+            Some(r) => {
+                if r >= 8 {
+                    self.code.push(0x45);
+                }
+                self.bytes(&[0x85, 0xC0 | (r & 7) << 3 | (r & 7)]); // test r32, r32
+            }
+            None => {
+                self.bytes(&[0x83]); // cmp dword [slot], 0
+                self.frame_operand(7, slot);
+                self.code.push(0);
+            }
+        }
     }
 
     /// Emits a jump with an empty target and returns where to patch it.
