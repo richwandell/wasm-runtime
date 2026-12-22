@@ -191,8 +191,8 @@ impl Store {
                 let instance = *instance;
                 let native = native.clone();
                 let calls_left = (MAX_CALL_DEPTH - depth) as u64;
-                self.native(instance, |context, memory, globals| {
-                    context.enter(&native, stack, base, calls_left, native_top, memory, globals)
+                self.native(instance, |context, view| {
+                    context.enter(&native, stack, base, calls_left, native_top, view)
                 })
             }
             FuncKind::Wasm { instance, code, native: None } => {
@@ -240,11 +240,7 @@ impl Store {
     fn native(
         &mut self,
         instance: usize,
-        run: impl FnOnce(
-            &mut jit::Context,
-            &mut [u8],
-            &mut dyn Iterator<Item = *mut u64>,
-        ) -> Result<jit::Exit, Trap>,
+        run: impl FnOnce(&mut jit::Context, jit::View) -> Result<jit::Exit, Trap>,
     ) -> Result<Option<Activation>, Trap> {
         let context = match &mut self.jit {
             Some(c) => c,
@@ -256,13 +252,26 @@ impl Store {
             None => &mut [],
         };
         let all = self.globals.as_mut_ptr();
+        let tables = &self.tables;
+        let mut tables = data.tables.iter().map(|&a| {
+            let elements = &tables[a].elements;
+            jit::TableView { elements: elements.as_ptr(), len: elements.len() as u64 }
+        });
         // SAFETY: instance addresses are indexes into `self.globals`, which
         // does not change while the native code runs.
         let mut globals = data
             .globals
             .iter()
             .map(|&a| unsafe { std::ptr::addr_of_mut!((*all.add(a)).value) });
-        Ok(match run(context, memory, &mut globals)? {
+        let view = jit::View {
+            memory,
+            globals: &mut globals,
+            tables: &mut tables,
+            funcs: &self.entries,
+            type_ids: &data.type_ids,
+            instance: instance as u32,
+        };
+        Ok(match run(context, view)? {
             jit::Exit::Returned => None,
             jit::Exit::Call { target, args, calls_left, suspended } => {
                 let depth = MAX_CALL_DEPTH - calls_left as usize;
@@ -356,8 +365,8 @@ impl Store {
                     };
                 }
                 Activation::Native(Native { instance, state: State::Waiting(suspended) }) => {
-                    let resumed = self.native(instance, |context, memory, globals| {
-                        context.resume(suspended, stack, memory, globals)
+                    let resumed = self.native(instance, |context, view| {
+                        context.resume(suspended, stack, view)
                     })?;
                     current = match resumed.or_else(|| callers.pop()) {
                         Some(next) => next,

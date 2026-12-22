@@ -153,6 +153,8 @@ pub(crate) struct GlobalInst {
 #[derive(Default)]
 pub(crate) struct InstanceData {
     pub(crate) types: Vec<Rc<FuncType>>,
+    /// The store's id for each of `types`.
+    pub(crate) type_ids: Vec<u32>,
     pub(crate) funcs: Vec<usize>,
     pub(crate) tables: Vec<usize>,
     pub(crate) memories: Vec<usize>,
@@ -167,6 +169,10 @@ pub(crate) struct InstanceData {
 #[derive(Default)]
 pub struct Store {
     pub(crate) funcs: Vec<FuncInst>,
+    /// What compiled code knows about each of `funcs`.
+    pub(crate) entries: Vec<jit::FuncEntry>,
+    /// The distinct signatures seen, by id.
+    signatures: Vec<FuncType>,
     pub(crate) tables: Vec<TableInst>,
     pub(crate) memories: Vec<MemoryInst>,
     pub(crate) globals: Vec<GlobalInst>,
@@ -199,8 +205,32 @@ impl Store {
 
     pub fn host_func(&mut self, ty: FuncType, func: HostFunc) -> Extern {
         self.hosts.push(func);
-        self.funcs.push(FuncInst { ty: Rc::new(ty), kind: FuncKind::Host(self.hosts.len() - 1) });
-        Extern::Func(self.funcs.len() - 1)
+        let kind = FuncKind::Host(self.hosts.len() - 1);
+        Extern::Func(self.add_func(Rc::new(ty), kind))
+    }
+
+    /// An equal signature always gets the same id.
+    fn type_id(&mut self, ty: &FuncType) -> u32 {
+        let known = self.signatures.iter().position(|s| s == ty);
+        known.unwrap_or_else(|| {
+            self.signatures.push(ty.clone());
+            self.signatures.len() - 1
+        }) as u32
+    }
+
+    /// Returns the new function's address.
+    fn add_func(&mut self, ty: Rc<FuncType>, kind: FuncKind) -> usize {
+        let (code, instance) = match &kind {
+            FuncKind::Wasm { instance, native, .. } => {
+                let code = native.as_ref().map_or(std::ptr::null(), NativeFunc::address);
+                (code, *instance as u32)
+            }
+            FuncKind::Host(_) => (std::ptr::null(), u32::MAX),
+        };
+        let type_id = self.type_id(&ty);
+        self.entries.push(jit::FuncEntry { code, type_id, instance });
+        self.funcs.push(FuncInst { ty, kind });
+        self.funcs.len() - 1
     }
 
     /// A memory the host creates for modules to import. Sizes are in pages.
@@ -325,17 +355,16 @@ impl Store {
         }
 
         let index = self.instances.len();
+        data.type_ids = m.types.iter().map(|t| self.type_id(t)).collect();
         let functions = m.functions.iter().zip(&module.code).zip(&module.native);
         for ((type_index, code), native) in functions {
-            data.funcs.push(self.funcs.len());
-            self.funcs.push(FuncInst {
-                ty: data.types[*type_index].clone(),
-                kind: FuncKind::Wasm {
-                    instance: index,
-                    code: code.clone(),
-                    native: native.clone(),
-                },
-            });
+            let kind = FuncKind::Wasm {
+                instance: index,
+                code: code.clone(),
+                native: native.clone(),
+            };
+            let ty = data.types[*type_index].clone();
+            data.funcs.push(self.add_func(ty, kind));
         }
         for table in &m.tables {
             data.tables.push(self.tables.len());

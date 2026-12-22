@@ -5,8 +5,9 @@
 //! Every op is handled. A function is left to the interpreter only if its frame
 //! is very large, or the CPU lacks SSE4.1 or POPCNT and the function needs it.
 //!
-//! Compiled functions call each other directly. For any other call (to an
-//! interpreted, imported or host function, or through a table) compiled code
+//! Compiled functions call each other directly, also through a table when the
+//! target is a compiled function of the same instance. For any other call (to an
+//! interpreted, imported or host function, say) compiled code
 //! *suspends*: it saves its stack pointer and returns to the run loop, which
 //! makes the call and then resumes it. Ops that need the runtime's own data
 //! (`memory.grow`, tables, segments) suspend the same way. No Rust code ever runs on the native
@@ -75,6 +76,42 @@ struct Env {
     table: u32,
     /// The table index, if `INDIRECT`.
     element: u32,
+    // For calls through a table.
+    /// The instance's tables.
+    tables: *const TableView,
+    /// Every function in the store, by address.
+    funcs: *const FuncEntry,
+    /// The store's id for each of the instance's types.
+    type_ids: *const u32,
+    instance: u32,
+}
+
+/// Where one of the instance's tables currently is.
+#[repr(C)]
+pub(crate) struct TableView {
+    pub(crate) elements: *const u64,
+    pub(crate) len: u64,
+}
+
+/// What a call through a table needs to know about a function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct FuncEntry {
+    /// Its machine code, or null if it has none.
+    pub(crate) code: *const u8,
+    /// Equal for equal signatures, across the store.
+    pub(crate) type_id: u32,
+    pub(crate) instance: u32,
+}
+
+/// The running instance, as `Context` needs to see it.
+pub(crate) struct View<'a> {
+    pub(crate) memory: &'a mut [u8],
+    pub(crate) globals: &'a mut dyn Iterator<Item = *mut u64>,
+    pub(crate) tables: &'a mut dyn Iterator<Item = TableView>,
+    pub(crate) funcs: &'a [FuncEntry],
+    pub(crate) type_ids: &'a [u32],
+    pub(crate) instance: u32,
 }
 
 const ENV_VALUES_END: u8 = 24;
@@ -83,6 +120,10 @@ const ENV_KIND: u8 = 64;
 const ENV_INDEX: u8 = 68;
 const ENV_TABLE: u8 = 72;
 const ENV_ELEMENT: u8 = 76;
+const ENV_TABLES: u8 = 80;
+const ENV_FUNCS: u8 = 88;
+const ENV_TYPE_IDS: u8 = 96;
+const ENV_INSTANCE: u8 = 104;
 
 /// `(frame, env, function, native_stack_top) -> status`
 type Enter = unsafe extern "sysv64" fn(*mut u64, *mut Env, *const u8, usize) -> u32;
@@ -162,11 +203,21 @@ pub(crate) struct NativeFunc {
     offset: usize,
 }
 
+impl NativeFunc {
+    /// Where its machine code starts, for as long as it is alive.
+    pub(crate) fn address(&self) -> *const u8 {
+        // SAFETY: `offset` is within the code.
+        unsafe { self.code.memory.as_ptr().add(self.offset) }
+    }
+}
+
 /// The stack native code runs on, and what it shares with the run loop.
 pub(crate) struct Context {
     native: MmapMut,
     /// Addresses of the current instance's globals, rebuilt on every entry.
     globals: Vec<*mut u64>,
+    /// Likewise its tables.
+    tables: Vec<TableView>,
     env: Env,
 }
 
@@ -211,26 +262,31 @@ impl Context {
             index: 0,
             table: 0,
             element: 0,
+            tables: std::ptr::null(),
+            funcs: std::ptr::null(),
+            type_ids: std::ptr::null(),
+            instance: 0,
         };
-        Ok(Context { native, globals: vec![], env })
+        Ok(Context { native, globals: vec![], tables: vec![], env })
     }
 
-    fn set_instance(
-        &mut self,
-        values: &mut [u64],
-        memory: &mut [u8],
-        globals: &mut dyn Iterator<Item = *mut u64>,
-    ) {
+    fn set_instance(&mut self, values: &mut [u64], view: View) {
         self.globals.clear();
-        self.globals.extend(globals);
-        self.env.memory = memory.as_mut_ptr();
-        self.env.memory_len = memory.len() as u64;
+        self.globals.extend(view.globals);
+        self.tables.clear();
+        self.tables.extend(view.tables);
+        self.env.memory = view.memory.as_mut_ptr();
+        self.env.memory_len = view.memory.len() as u64;
         self.env.globals = self.globals.as_ptr();
         self.env.values_end = values.as_mut_ptr_range().end;
+        self.env.tables = self.tables.as_ptr();
+        self.env.funcs = view.funcs.as_ptr();
+        self.env.type_ids = view.type_ids.as_ptr();
+        self.env.instance = view.instance;
     }
 
-    /// Calls `func`, whose frame starts at `values[base]`. `memory` and
-    /// `globals` are those of its instance. `below` is the stack pointer of the
+    /// Calls `func`, whose frame starts at `values[base]`. `view` is of its
+    /// instance. `below` is the stack pointer of the
     /// innermost suspended code, if any.
     pub(crate) fn enter(
         &mut self,
@@ -239,17 +295,17 @@ impl Context {
         base: usize,
         calls_left: u64,
         below: Option<usize>,
-        memory: &mut [u8],
-        globals: &mut dyn Iterator<Item = *mut u64>,
+        view: View,
     ) -> Result<Exit, Trap> {
-        self.set_instance(values, memory, globals);
+        self.set_instance(values, view);
         self.env.calls_left = calls_left;
         let top = below.unwrap_or(self.native.as_mut_ptr() as usize + NATIVE_STACK);
         let frame = values[base..].as_mut_ptr();
         // SAFETY: the code was generated from validated ops. It only touches
         // frame slots, after checking the whole frame fits below `values_end`;
-        // memory, after checking each access against its length; and the
-        // globals the instance has. Native stack use is bounded by `calls_left`.
+        // memory, after checking each access against its length; the globals
+        // and tables the instance has; and, through a table, only code of this
+        // instance with the expected signature. Native stack use is bounded by `calls_left`.
         let status = unsafe {
             let start = func.code.memory.as_ptr();
             let enter: Enter = std::mem::transmute(start);
@@ -264,10 +320,9 @@ impl Context {
         &mut self,
         suspended: Suspended,
         values: &mut [u64],
-        memory: &mut [u8],
-        globals: &mut dyn Iterator<Item = *mut u64>,
+        view: View,
     ) -> Result<Exit, Trap> {
-        self.set_instance(values, memory, globals);
+        self.set_instance(values, view);
         self.env.resume_sp = suspended.stack_pointer;
         self.env.calls_left = suspended.calls_left;
         // SAFETY: `stack_pointer` is where this code suspended, and nothing has
@@ -711,6 +766,58 @@ impl Translator<'_> {
         self.asm.bytes(&[0xF3, 0xAA]); // rep stosb
     }
 
+    /// Calls a table's function directly if it is compiled code of this
+    /// instance with the right signature. Otherwise, including every case that
+    /// traps, the run loop is asked to do it.
+    fn call_indirect(&mut self, type_index: u32, table: u32, index: u32, base: u32) {
+        let view = (table * 16) as i32;
+        let mut slow = vec![];
+        self.asm.load(false, Reg::Rax, index);
+        self.asm.bytes(&[0x49, 0x8B, 0x4F, ENV_TABLES]); // mov rcx, [env.tables]
+        self.asm.bytes(&[0x48, 0x3B, 0x81]); // cmp rax, [rcx + len]
+        self.asm.bytes(&(view + 8).to_le_bytes());
+        slow.push(self.asm.jump_if(Cond::AboveEqual));
+        self.asm.bytes(&[0x48, 0x8B, 0x89]); // mov rcx, [rcx + elements]
+        self.asm.bytes(&view.to_le_bytes());
+        self.asm.bytes(&[0x48, 0x8B, 0x04, 0xC1]); // mov rax, [rcx + rax * 8]
+        self.asm.bytes(&[0x48, 0x83, 0xE8, 0x01]); // sub rax, 1: null is 0
+        slow.push(self.asm.jump_if(Cond::Below));
+        self.asm.bytes(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4: entry size
+        self.asm.bytes(&[0x49, 0x03, 0x47, ENV_FUNCS]); // add rax, [env.funcs]
+        self.asm.bytes(&[0x8B, 0x48, 0x0C]); // mov ecx, [rax + instance]
+        self.asm.bytes(&[0x41, 0x3B, 0x4F, ENV_INSTANCE]); // cmp ecx, [env.instance]
+        slow.push(self.asm.jump_if(Cond::NotEqual));
+        self.asm.bytes(&[0x49, 0x8B, 0x4F, ENV_TYPE_IDS]); // mov rcx, [env.type_ids]
+        self.asm.bytes(&[0x8B, 0x89]); // mov ecx, [rcx + type_index * 4]
+        self.asm.bytes(&(type_index as i32 * 4).to_le_bytes());
+        self.asm.bytes(&[0x39, 0x48, 0x08]); // cmp [rax + type_id], ecx
+        slow.push(self.asm.jump_if(Cond::NotEqual));
+        self.asm.bytes(&[0x48, 0x8B, 0x00]); // mov rax, [rax + code]
+        self.asm.bytes(&[0x48, 0x85, 0xC0]); // test rax, rax
+        slow.push(self.asm.jump_if(Cond::Equal));
+        self.argument_address(base);
+        self.asm.bytes(&[0xFF, 0xD0]); // call rax
+        self.check_status();
+        let done = self.asm.jump();
+
+        let here = self.asm.here();
+        for hole in slow {
+            self.asm.patch(hole, here);
+        }
+        self.argument_address(base);
+        self.asm.env_store_rdi(ENV_ARGS);
+        self.asm.env_constant(ENV_KIND, INDIRECT);
+        self.asm.env_constant(ENV_INDEX, type_index);
+        self.asm.env_constant(ENV_TABLE, table);
+        self.asm.load(false, Reg::Rax, index);
+        self.asm.env_store_eax(ENV_ELEMENT);
+        let hole = self.asm.call();
+        self.suspends.push(hole);
+        self.check_status();
+        let here = self.asm.here();
+        self.asm.patch(done, here);
+    }
+
     /// Has the run loop do what compiled code cannot.
     fn runtime_op(&mut self, op: &Op) {
         self.argument_address(0);
@@ -852,16 +959,7 @@ impl Translator<'_> {
                 self.check_status();
             }
             Op::CallIndirect { type_index, table, index, base } => {
-                self.argument_address(base);
-                self.asm.env_store_rdi(ENV_ARGS);
-                self.asm.env_constant(ENV_KIND, INDIRECT);
-                self.asm.env_constant(ENV_INDEX, type_index);
-                self.asm.env_constant(ENV_TABLE, table);
-                self.asm.load(false, Reg::Rax, index);
-                self.asm.env_store_eax(ENV_ELEMENT);
-                let hole = self.asm.call();
-                self.suspends.push(hole);
-                self.check_status();
+                self.call_indirect(type_index, table, index, base)
             }
             Op::Select { dst, a, b, cond } => {
                 self.asm.load(true, Reg::Rax, a);
