@@ -1,7 +1,7 @@
 //! A baseline compiler from `Op`s to x86-64. Each op becomes a few instructions
-//! that work on the frame slots in memory. There are two optimisations: a
-//! function's most used locals are kept in registers, and short sequences of
-//! ops are fused (see `fuse.rs`).
+//! that work on the frame slots in memory. There are two optimisations: the
+//! most used slots are kept in registers (see `regions.rs`), and short sequences
+//! of ops are fused (see `fuse.rs`).
 //!
 //! Every op is handled. A function is left to the interpreter only if its frame
 //! is very large, or the CPU lacks SSE4.1 or POPCNT and the function needs it.
@@ -25,6 +25,7 @@
 mod asm;
 mod float;
 mod fuse;
+mod regions;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -35,6 +36,7 @@ use crate::compile::{Branch, CompiledFunc, Op};
 use crate::error::Trap;
 use asm::{Asm, Cond, Reg};
 use float::{Comparison, Int};
+use regions::Regions;
 
 const UNREACHABLE: u32 = 1;
 const EXHAUSTED: u32 = 2;
@@ -470,6 +472,7 @@ struct Translator<'a> {
     traps: Vec<(usize, u32)>,
     /// Jumps that leave the function with `eax` already holding a status.
     exits: Vec<usize>,
+    regions: &'a Regions,
 }
 
 /// The ops `op` can jump to.
@@ -500,29 +503,24 @@ fn weights(ops: &[Op]) -> Vec<u64> {
 /// `None` if the function uses something unsupported.
 ///
 /// Translates twice: once to count how the slots are used, and again with the
-/// busiest slots in registers.
+/// busiest slots of each region in registers.
 fn translate(f: &CompiledFunc, runtime_ops: &mut Vec<Op>) -> Option<Body> {
     let weights = weights(&f.ops);
+    let mut regions = Regions::find(&f.ops);
     let before = runtime_ops.len();
-    let (_, uses) = emit(f, runtime_ops, &weights, vec![])?;
+    let (_, uses) = emit(f, runtime_ops, &weights, &regions)?;
     runtime_ops.truncate(before);
 
-    let mut slots: Vec<(u64, u32)> = (0..f.frame_size as u32)
-        .filter_map(|slot| uses.get(&slot).map(|&n| (n, slot)))
-        // Fewer uses would not repay saving and restoring around calls.
-        .filter(|&(n, _)| n > 2)
-        .collect();
-    slots.sort_by_key(|&(n, slot)| (std::cmp::Reverse(n), slot));
-    let pinned = slots.iter().zip(asm::PINNABLE).map(|(&(_, slot), r)| (slot, r)).collect();
-    emit(f, runtime_ops, &weights, pinned).map(|(body, _)| body)
+    regions.allocate(&uses);
+    emit(f, runtime_ops, &weights, &regions).map(|(body, _)| body)
 }
 
 fn emit(
     f: &CompiledFunc,
     runtime_ops: &mut Vec<Op>,
     weights: &[u64],
-    pinned: Vec<(u32, u8)>,
-) -> Option<(Body, HashMap<u32, u64>)> {
+    regions: &Regions,
+) -> Option<(Body, HashMap<(usize, u32), u64>)> {
     if f.frame_size > MAX_FRAME {
         return None;
     }
@@ -535,6 +533,7 @@ fn emit(
         returns: vec![],
         traps: vec![],
         exits: vec![],
+        regions,
     };
 
     // push rbx; mov rbx, rdi
@@ -561,14 +560,22 @@ fn emit(
     }
 
     // Pinned only now: the code above sets up the frame in memory.
-    t.asm.pinned = pinned;
+    t.asm.region = regions.of(0);
+    t.asm.pinned = regions.registers(t.asm.region);
     t.asm.reload_all();
 
-    let jumped_to: HashSet<usize> =
+    let mut jumped_to: HashSet<usize> =
         f.ops.iter().flat_map(targets).map(|t| t as usize).collect();
+    // Ops are not fused across regions either.
+    jumped_to.extend((1..f.ops.len()).filter(|&i| regions.of(i) != regions.of(i - 1)));
     let mut starts = Vec::with_capacity(f.ops.len());
     while starts.len() < f.ops.len() {
         let at = starts.len();
+        // Running into another region changes the registers. Jumps to here do
+        // that for themselves, so they land after this.
+        t.change_region(at);
+        t.asm.region = regions.of(at);
+        t.asm.pinned = regions.registers(t.asm.region);
         t.asm.weight = weights[at];
         starts.push(t.asm.here());
         match t.fuse(&f.ops[at..], at, &jumped_to, f.params + f.locals) {
@@ -578,9 +585,10 @@ fn emit(
         }
     }
 
+    // The results may be in registers.
+    t.asm.spill_all();
     // Normal exit: add r14, 1; xor eax, eax
     let ok = t.asm.here();
-    t.asm.spill_all(); // the results may be in registers
     t.asm.bytes(&[0x49, 0x83, 0xC6, 0x01, 0x31, 0xC0]);
     let exit = t.asm.here();
     t.asm.bytes(&[0x5B, 0xC3]); // pop rbx; ret
@@ -669,14 +677,34 @@ impl Translator<'_> {
         self.asm.store(dst, Reg::Rax);
     }
 
+    /// Swaps the registers for those of the region `target` is in, if it is
+    /// not the current one. Changes no flags.
+    fn change_region(&mut self, target: usize) {
+        let to = self.regions.of(target);
+        if to != self.asm.region {
+            self.asm.spill_all();
+            let current = std::mem::replace(&mut self.asm.pinned, self.regions.registers(to));
+            self.asm.reload_all();
+            self.asm.pinned = current;
+        }
+    }
+
     fn jump_to(&mut self, target: u32) {
+        self.change_region(target as usize);
         let hole = self.asm.jump();
         self.jumps.push((hole, target));
     }
 
     fn jump_to_if(&mut self, cond: Cond, target: u32) {
-        let hole = self.asm.jump_if(cond);
-        self.jumps.push((hole, target));
+        if self.regions.of(target as usize) == self.asm.region {
+            let hole = self.asm.jump_if(cond);
+            self.jumps.push((hole, target));
+        } else {
+            let skip = self.asm.jump_if(cond.negate());
+            self.jump_to(target);
+            let here = self.asm.here();
+            self.asm.patch(skip, here);
+        }
     }
 
     fn branch(&mut self, b: &Branch) {
@@ -1016,6 +1044,7 @@ impl Translator<'_> {
                 for i in 0..results as u32 {
                     self.asm.copy(i, src + i);
                 }
+                self.asm.spill_all(); // the results may be in registers
                 let hole = self.asm.jump();
                 self.returns.push(hole);
             }

@@ -89,7 +89,7 @@ Set `WASM_JIT=1` to run them with the JIT enabled.
     * [x] indirect calls within an instance, without going back to the runtime
     * [x] the busiest locals and stack values of each function kept in registers
     * [x] comparisons fused with branches, constants built into instructions
-    * [ ] registers chosen per loop rather than per function
+    * [x] registers chosen per loop
 
 # build.sh
 

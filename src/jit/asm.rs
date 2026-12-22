@@ -72,8 +72,11 @@ pub(super) struct Asm {
     pub(super) code: Vec<u8>,
     /// (slot, register). Ordered, so that the same input gives the same code.
     pub(super) pinned: Vec<(u32, u8)>,
-    /// How often each slot has been accessed, counting `weight` each time.
-    pub(super) uses: HashMap<u32, u64>,
+    /// The region of the function being translated.
+    pub(super) region: usize,
+    /// How often each slot has been accessed in each region, counting `weight`
+    /// each time.
+    pub(super) uses: HashMap<(usize, u32), u64>,
     pub(super) weight: u64,
 }
 
@@ -94,7 +97,7 @@ impl Asm {
     }
 
     fn register(&mut self, slot: u32) -> Option<u8> {
-        *self.uses.entry(slot).or_insert(0) += self.weight;
+        *self.uses.entry((self.region, slot)).or_insert(0) += self.weight;
         self.pinned.iter().find(|&&(s, _)| s == slot).map(|&(_, r)| r)
     }
 
