@@ -20,10 +20,26 @@ pub(super) enum Cond {
     BelowEqual = 0x6,
     Above = 0x7,
     Sign = 0x8,
+    Parity = 0xA,
+    NotParity = 0xB,
     Less = 0xC,
     GreaterEqual = 0xD,
     LessEqual = 0xE,
     Greater = 0xF,
+}
+
+impl Cond {
+    /// The opposite condition; x86 pairs them up in the low bit.
+    pub(super) fn negate(self) -> Cond {
+        use Cond::*;
+        match self {
+            Below => AboveEqual,
+            AboveEqual => Below,
+            BelowEqual => Above,
+            Above => BelowEqual,
+            _ => unreachable!("not needed"),
+        }
+    }
 }
 
 #[derive(Default)]

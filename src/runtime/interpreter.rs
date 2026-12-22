@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use super::{Caller, FuncKind, MemoryInst, Store, Value};
+use super::{Caller, FuncKind, InstanceData, MemoryInst, Store, TableInst, Value};
 use crate::error::Trap;
 use crate::jit;
 use crate::numeric::{exec, for_each_op};
@@ -89,6 +89,84 @@ fn branch(regs: &mut [u64], pc: &mut usize, b: Branch) {
 fn operands(regs: &[u64], at: u32) -> (u32, u64, u32) {
     let at = at as usize;
     (regs[at] as u32, regs[at + 1], regs[at + 2] as u32)
+}
+
+/// The ops that work on the runtime's own data, for both engines.
+#[inline(never)]
+fn runtime_op(
+    op: &Op,
+    regs: &mut [u64],
+    memory: &mut MemoryInst,
+    data: &mut InstanceData,
+    tables: &mut [TableInst],
+) -> Result<(), Trap> {
+    match *op {
+        Op::MemoryGrow { dst, delta } => {
+            let old = memory.grow(regs[delta as usize] as u32).unwrap_or(u32::MAX);
+            regs[dst as usize] = old as u64;
+        }
+        Op::MemoryInit { data: segment, at } => {
+            let segment = &data.datas[segment as usize];
+            let memory = &mut memory.data;
+            let (d, s, n) = operands(regs, at);
+            let from = range(s as u32, n, segment.len(), Trap::MemoryOutOfBounds)?;
+            let to = range(d, n, memory.len(), Trap::MemoryOutOfBounds)?;
+            memory[to].copy_from_slice(&segment[from]);
+        }
+        Op::DataDrop(x) => data.datas[x as usize] = Vec::new().into(),
+        Op::TableGet { dst, index, table } => {
+            let a = data.tables[table as usize];
+            let i = regs[index as usize] as u32 as usize;
+            regs[dst as usize] = *tables[a].elements.get(i).ok_or(Trap::TableOutOfBounds)?;
+        }
+        Op::TableSet { index, value, table } => {
+            let a = data.tables[table as usize];
+            let i = regs[index as usize] as u32 as usize;
+            *tables[a].elements.get_mut(i).ok_or(Trap::TableOutOfBounds)? = regs[value as usize];
+        }
+        Op::TableSize { dst, table } => {
+            let a = data.tables[table as usize];
+            regs[dst as usize] = tables[a].elements.len() as u64;
+        }
+        Op::TableGrow { table, at } => {
+            let a = data.tables[table as usize];
+            let at = at as usize;
+            let (init, delta) = (regs[at], regs[at + 1] as u32);
+            let old = tables[a].grow(delta, init).unwrap_or(u32::MAX);
+            regs[at] = old as u64;
+        }
+        Op::TableFill { table, at } => {
+            let a = data.tables[table as usize];
+            let elements = &mut tables[a].elements;
+            let (d, value, n) = operands(regs, at);
+            let to = range(d, n, elements.len(), Trap::TableOutOfBounds)?;
+            elements[to].fill(value);
+        }
+        Op::TableCopy { dst, src, at } => {
+            let (dst, src) = (data.tables[dst as usize], data.tables[src as usize]);
+            let (d, s, n) = operands(regs, at);
+            let from = range(s as u32, n, tables[src].elements.len(), Trap::TableOutOfBounds)?;
+            let to = range(d, n, tables[dst].elements.len(), Trap::TableOutOfBounds)?;
+            if src == dst {
+                tables[dst].elements.copy_within(from, to.start);
+            } else {
+                let items = tables[src].elements[from].to_vec();
+                tables[dst].elements[to].copy_from_slice(&items);
+            }
+        }
+        Op::TableInit { elem, table, at } => {
+            let target = &mut tables[data.tables[table as usize]].elements;
+            let segment = &data.elements[elem as usize];
+            let (d, s, n) = operands(regs, at);
+            let from = range(s as u32, n, segment.len(), Trap::TableOutOfBounds)?;
+            let to = range(d, n, target.len(), Trap::TableOutOfBounds)?;
+            target[to].copy_from_slice(&segment[from]);
+        }
+        Op::ElemDrop(x) => data.elements[x as usize] = vec![],
+        Op::RefFunc { dst, func } => regs[dst as usize] = data.funcs[func as usize] as u64 + 1,
+        _ => unreachable!("not a runtime op"),
+    }
+    Ok(())
 }
 
 impl Store {
@@ -194,6 +272,20 @@ impl Store {
         })
     }
 
+    /// An op run on behalf of compiled code. Out of line to leave the code
+    /// around the interpreter loop as small as it can be.
+    #[inline(never)]
+    fn run_suspended_op(&mut self, op: &Op, instance: usize, regs: &mut [u64]) -> Result<(), Trap> {
+        let data = &mut self.instances[instance];
+        // Stands in for modules without a memory, which table ops do not need.
+        let mut no_memory = MemoryInst { data: vec![], max: Some(0) };
+        let memory = match data.memories.first() {
+            Some(&a) => &mut self.memories[a],
+            None => &mut no_memory,
+        };
+        runtime_op(op, regs, memory, data, &mut self.tables)
+    }
+
     /// The function a `call_indirect` in `instance` refers to.
     fn indirect(&self, instance: usize, type_index: u32, table: u32, element: u32) -> Result<usize, Trap> {
         let data = &self.instances[instance];
@@ -244,6 +336,12 @@ impl Store {
                         jit::Target::Direct(f) => self.instances[instance].funcs[f as usize],
                         jit::Target::Indirect { type_index, table, element } => {
                             self.indirect(instance, type_index, table, element)?
+                        }
+                        jit::Target::Runtime(op) => {
+                            self.run_suspended_op(&op, instance, &mut stack[args..])?;
+                            let state = State::Waiting(suspended);
+                            current = Activation::Native(Native { instance, state });
+                            continue;
                         }
                     };
                     let top = Some(suspended.stack_pointer);
@@ -352,21 +450,6 @@ impl Store {
                         self.globals[a].value = regs[*src as usize];
                     },
                     Op::MemorySize { dst } => regs[*dst as usize] = memory.pages() as u64,
-                    Op::MemoryGrow { dst, delta } => {
-                        let old = memory.grow(regs[*delta as usize] as u32).unwrap_or(u32::MAX);
-                        regs[*dst as usize] = old as u64;
-                    },
-                    Op::MemoryInit { data, at } => {
-                        let segment = &self.instances[instance].datas[*data as usize];
-                        let memory = &mut memory.data;
-                        let (d, s, n) = operands(regs, *at);
-                        let from = range(s as u32, n, segment.len(), Trap::MemoryOutOfBounds)?;
-                        let to = range(d, n, memory.len(), Trap::MemoryOutOfBounds)?;
-                        memory[to].copy_from_slice(&segment[from]);
-                    },
-                    Op::DataDrop(x) => {
-                        self.instances[instance].datas[*x as usize] = Vec::new().into();
-                    },
                     Op::MemoryCopy { at } => {
                         let memory = &mut memory.data;
                         let (d, s, n) = operands(regs, *at);
@@ -380,65 +463,22 @@ impl Store {
                         let to = range(d, n, memory.len(), Trap::MemoryOutOfBounds)?;
                         memory[to].fill(value as u8);
                     },
-                    Op::TableGet { dst, index, table } => {
-                        let a = self.instances[instance].tables[*table as usize];
-                        let i = regs[*index as usize] as u32 as usize;
-                        regs[*dst as usize] =
-                            *self.tables[a].elements.get(i).ok_or(Trap::TableOutOfBounds)?;
-                    },
-                    Op::TableSet { index, value, table } => {
-                        let a = self.instances[instance].tables[*table as usize];
-                        let i = regs[*index as usize] as u32 as usize;
-                        *self.tables[a].elements.get_mut(i).ok_or(Trap::TableOutOfBounds)? =
-                            regs[*value as usize];
-                    },
-                    Op::TableSize { dst, table } => {
-                        let a = self.instances[instance].tables[*table as usize];
-                        regs[*dst as usize] = self.tables[a].elements.len() as u64;
-                    },
-                    Op::TableGrow { table, at } => {
-                        let a = self.instances[instance].tables[*table as usize];
-                        let at = *at as usize;
-                        let (init, delta) = (regs[at], regs[at + 1] as u32);
-                        let old = self.tables[a].grow(delta, init).unwrap_or(u32::MAX);
-                        regs[at] = old as u64;
-                    },
-                    Op::TableFill { table, at } => {
-                        let a = self.instances[instance].tables[*table as usize];
-                        let elements = &mut self.tables[a].elements;
-                        let (d, value, n) = operands(regs, *at);
-                        let to = range(d, n, elements.len(), Trap::TableOutOfBounds)?;
-                        elements[to].fill(value);
-                    },
-                    Op::TableCopy { dst, src, at } => {
-                        let data = &self.instances[instance];
-                        let (dst, src) = (data.tables[*dst as usize], data.tables[*src as usize]);
-                        let (d, s, n) = operands(regs, *at);
-                        let from = range(s as u32, n, self.tables[src].elements.len(), Trap::TableOutOfBounds)?;
-                        let to = range(d, n, self.tables[dst].elements.len(), Trap::TableOutOfBounds)?;
-                        if src == dst {
-                            self.tables[dst].elements.copy_within(from, to.start);
-                        } else {
-                            let items = self.tables[src].elements[from].to_vec();
-                            self.tables[dst].elements[to].copy_from_slice(&items);
-                        }
-                    },
-                    Op::TableInit { elem, table, at } => {
-                        let data = &self.instances[instance];
-                        let target = &mut self.tables[data.tables[*table as usize]].elements;
-                        let segment = &data.elements[*elem as usize];
-                        let (d, s, n) = operands(regs, *at);
-                        let from = range(s as u32, n, segment.len(), Trap::TableOutOfBounds)?;
-                        let to = range(d, n, target.len(), Trap::TableOutOfBounds)?;
-                        target[to].copy_from_slice(&segment[from]);
-                    },
-                    Op::ElemDrop(x) => self.instances[instance].elements[*x as usize] = vec![],
                     Op::RefIsNull { dst, src } => {
                         regs[*dst as usize] = (regs[*src as usize] == 0) as u64;
                     },
-                    Op::RefFunc { dst, func } => {
-                        regs[*dst as usize] =
-                            self.instances[instance].funcs[*func as usize] as u64 + 1;
+                    op @ (Op::MemoryGrow { .. }
+                    | Op::MemoryInit { .. }
+                    | Op::DataDrop(_)
+                    | Op::TableGet { .. }
+                    | Op::TableSet { .. }
+                    | Op::TableSize { .. }
+                    | Op::TableGrow { .. }
+                    | Op::TableFill { .. }
+                    | Op::TableCopy { .. }
+                    | Op::TableInit { .. }
+                    | Op::ElemDrop(_)
+                    | Op::RefFunc { .. }) => {
+                        runtime_op(op, regs, memory, &mut self.instances[instance], &mut self.tables)?
                     },
                 }}
             };

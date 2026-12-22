@@ -33,10 +33,10 @@ let result = store.invoke_export(instance, "add", &[Value::I32(2), Value::I32(3)
 Host functions are created with `Store::host_func` and made importable with
 `Linker::define`.
 
-`--jit` compiles functions to x86-64 machine code before running them. It only
-handles integer arithmetic, control flow, calls, globals, loads and stores so
-far, so functions that use floating point maths, bulk memory and so on are still
-interpreted. Compiled and interpreted functions can call each other.
+`--jit` compiles functions to x86-64 machine code before running them. It
+handles every instruction the interpreter does. A function is only left to the
+interpreter if its stack frame is very large, or it needs SSE4.1 or POPCNT and
+the CPU lacks them.
 
 ```sh
 ./target/release/wasm-runtime --jit --invoke fib fib.wasm 32
@@ -84,11 +84,10 @@ Set `WASM_JIT=1` to run them with the JIT enabled.
 * [ ] WebAssembly 3.0 features (GC, exceptions, tail calls, memory64, ...)
 * [ ] Component model (`wasm32-wasip2`)
 * [ ] JIT
-    * [x] integer arithmetic, control flow, `br_table`
-    * [x] globals, loads and stores
-    * [x] direct, indirect and host calls
-    * [x] division, `clz`
-    * [ ] `ctz`, `popcnt`, floats, bulk memory, `memory.grow`
+    * [x] every instruction
+    * [x] calls between compiled, interpreted and host functions
+    * [ ] indirect calls without going back to the runtime
+    * [ ] register allocation
 
 # build.sh
 

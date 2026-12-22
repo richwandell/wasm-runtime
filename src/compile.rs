@@ -47,7 +47,7 @@ macro_rules! define_op {
         /// What the interpreter runs. Operands are named by frame slot: locals
         /// come first, followed by one slot per operand stack position. Every
         /// instruction has its own variant, so executing one takes one `match`.
-        #[derive(Debug)]
+        #[derive(Clone, Debug)]
         pub(crate) enum Op {
             Unreachable,
             Copy { dst: u32, src: u32 },

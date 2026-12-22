@@ -2,14 +2,14 @@
 //! that work directly on the frame slots in memory; there is no register
 //! allocation or optimisation.
 //!
-//! Integer arithmetic, control flow, calls, globals, loads and stores are
-//! handled so far (of the bit counting ops, only `clz`). A function is compiled if all of its ops are supported;
-//! everything else stays in the interpreter.
+//! Every op is handled. A function is left to the interpreter only if its frame
+//! is very large, or the CPU lacks SSE4.1 or POPCNT and the function needs it.
 //!
 //! Compiled functions call each other directly. For any other call (to an
 //! interpreted, imported or host function, or through a table) compiled code
 //! *suspends*: it saves its stack pointer and returns to the run loop, which
-//! makes the call and then resumes it. No Rust code ever runs on the native
+//! makes the call and then resumes it. Ops that need the runtime's own data
+//! (`memory.grow`, tables, segments) suspend the same way. No Rust code ever runs on the native
 //! stack, and calls between the two engines do not recurse.
 //!
 //! Register use in generated code: `rbx` points at the current frame, `r14`
@@ -17,10 +17,11 @@
 //! `r13` are the address and length of linear memory, `rbp` points to a table of
 //! global addresses, and `eax` returns a status (0, or a trap).
 //!
-//! Memory cannot move while native code runs: `memory.grow` is not compiled, and
-//! memory is looked up again on every resume.
+//! Memory cannot move while native code runs: growing it suspends, and it is
+//! looked up again on every resume.
 
 mod asm;
+mod float;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -30,24 +31,26 @@ use memmap2::{Mmap, MmapMut};
 use crate::compile::{Branch, CompiledFunc, Op};
 use crate::error::Trap;
 use asm::{Asm, Cond, Reg};
+use float::{Comparison, Int};
 
 const UNREACHABLE: u32 = 1;
 const EXHAUSTED: u32 = 2;
 const OUT_OF_BOUNDS: u32 = 3;
-/// Not a trap: compiled code has suspended to have a call made.
+/// Not a trap: compiled code has suspended to have the run loop do something.
 const CALL_OUT: u32 = 4;
 const DIVIDE_BY_ZERO: u32 = 5;
 const INTEGER_OVERFLOW: u32 = 6;
+const INVALID_CONVERSION: u32 = 7;
 
 const DIRECT: u32 = 0;
 const INDIRECT: u32 = 1;
+const RUNTIME: u32 = 2;
 
 /// Native stack. Each level of calls takes at most 64 bytes and the depth limit
 /// is 50 000.
 const NATIVE_STACK: usize = 4 << 20;
 /// Keeps frames and displacements small; larger functions are interpreted.
 const MAX_FRAME: usize = 1 << 16;
-const MAX_LOCALS: usize = 256;
 
 /// What native code and the run loop tell each other. The offsets below are
 /// used by the generated code.
@@ -62,12 +65,15 @@ struct Env {
     host_sp: usize,
     /// The native stack, while native code is suspended.
     resume_sp: usize,
-    // The call being asked for.
+    // What is being asked for.
+    /// Where a call's arguments start, or the frame for a runtime op.
     args: *mut u64,
     kind: u32,
-    /// Function index if `DIRECT`, type index if `INDIRECT`.
+    /// Function index if `DIRECT`, type index if `INDIRECT`, position in
+    /// `Code::ops` if `RUNTIME`.
     index: u32,
     table: u32,
+    /// The table index, if `INDIRECT`.
     element: u32,
 }
 
@@ -145,6 +151,8 @@ const SUSPEND: &[u8] = &[
 /// The machine code for one module.
 pub(crate) struct Code {
     memory: Mmap,
+    /// The ops compiled code suspends to have run.
+    ops: Vec<Op>,
 }
 
 /// One compiled function.
@@ -167,6 +175,8 @@ pub(crate) enum Target {
     /// A function index in the caller's module.
     Direct(u32),
     Indirect { type_index: u32, table: u32, element: u32 },
+    /// Not a call: run this op on the frame at `args`.
+    Runtime(Op),
 }
 
 /// Compiled code waiting for a call to be made.
@@ -277,12 +287,17 @@ impl Context {
             OUT_OF_BOUNDS => Err(Trap::MemoryOutOfBounds),
             DIVIDE_BY_ZERO => Err(Trap::IntegerDivideByZero),
             INTEGER_OVERFLOW => Err(Trap::IntegerOverflow),
+            INVALID_CONVERSION => Err(Trap::InvalidConversionToInteger),
             CALL_OUT => {
                 let env = &self.env;
-                let target = if env.kind == DIRECT {
-                    Target::Direct(env.index)
-                } else {
-                    Target::Indirect { type_index: env.index, table: env.table, element: env.element }
+                let target = match env.kind {
+                    DIRECT => Target::Direct(env.index),
+                    INDIRECT => Target::Indirect {
+                        type_index: env.index,
+                        table: env.table,
+                        element: env.element,
+                    },
+                    _ => Target::Runtime(code.ops[env.index as usize].clone()),
                 };
                 Ok(Exit::Call {
                     target,
@@ -308,7 +323,8 @@ pub(crate) fn compile(funcs: &[Rc<CompiledFunc>], imported: usize) -> Vec<Option
         return none();
     }
 
-    let bodies: Vec<Option<Body>> = funcs.iter().map(|f| translate(f)).collect();
+    let mut runtime_ops = vec![];
+    let bodies: Vec<Option<Body>> = funcs.iter().map(|f| translate(f, &mut runtime_ops)).collect();
 
     // The stubs `Context` uses, then the functions.
     let mut asm = Asm::default();
@@ -366,7 +382,7 @@ pub(crate) fn compile(funcs: &[Rc<CompiledFunc>], imported: usize) -> Vec<Option
         m.make_exec()
     });
     let code = match memory {
-        Ok(memory) => Rc::new(Code { memory }),
+        Ok(memory) => Rc::new(Code { memory, ops: runtime_ops }),
         Err(_) => return none(),
     };
     offsets
@@ -384,8 +400,10 @@ struct Body {
     suspends: Vec<usize>,
 }
 
-struct Translator {
+struct Translator<'a> {
     asm: Asm,
+    /// Shared by the whole module.
+    runtime_ops: &'a mut Vec<Op>,
     calls: Vec<(usize, u32)>,
     suspends: Vec<usize>,
     /// Jumps to another op, by op index.
@@ -398,12 +416,13 @@ struct Translator {
 }
 
 /// `None` if the function uses something unsupported.
-fn translate(f: &CompiledFunc) -> Option<Body> {
-    if f.frame_size > MAX_FRAME || f.locals > MAX_LOCALS {
+fn translate(f: &CompiledFunc, runtime_ops: &mut Vec<Op>) -> Option<Body> {
+    if f.frame_size > MAX_FRAME {
         return None;
     }
     let mut t = Translator {
         asm: Asm::default(),
+        runtime_ops,
         calls: vec![],
         suspends: vec![],
         jumps: vec![],
@@ -423,8 +442,15 @@ fn translate(f: &CompiledFunc) -> Option<Body> {
     t.trap_if(Cond::Above, EXHAUSTED);
     if f.locals > 0 {
         t.asm.bytes(&[0x31, 0xC0]); // xor eax, eax
-        for local in f.params..f.params + f.locals {
-            t.asm.store(local as u32, Reg::Rax);
+        if f.locals <= 16 {
+            for local in f.params..f.params + f.locals {
+                t.asm.store(local as u32, Reg::Rax);
+            }
+        } else {
+            t.argument_address(f.params as u32);
+            t.asm.bytes(&[0xB9]); // mov ecx, count
+            t.asm.bytes(&(f.locals as u32).to_le_bytes());
+            t.asm.bytes(&[0xF3, 0x48, 0xAB]); // rep stosq
         }
     }
 
@@ -468,7 +494,26 @@ fn translate(f: &CompiledFunc) -> Option<Body> {
     Some(Body { code: t.asm.code, calls: t.calls, suspends: t.suspends })
 }
 
-impl Translator {
+#[cfg(target_arch = "x86_64")]
+fn cpu_has(op: &Op) -> bool {
+    use Op::*;
+    match op {
+        F32Ceil { .. } | F32Floor { .. } | F32Trunc { .. } | F32Nearest { .. }
+        | F64Ceil { .. } | F64Floor { .. } | F64Trunc { .. } | F64Nearest { .. } => {
+            is_x86_feature_detected!("sse4.1")
+        }
+        I32Popcnt { .. } | I64Popcnt { .. } => is_x86_feature_detected!("popcnt"),
+        _ => true,
+    }
+}
+
+/// Nothing is compiled on other architectures.
+#[cfg(not(target_arch = "x86_64"))]
+fn cpu_has(_: &Op) -> bool {
+    false
+}
+
+impl Translator<'_> {
     /// `dst = a <op> b`, for x86 instructions of the form `op reg, mem`.
     fn binary(&mut self, wide: bool, opcode: &[u8], dst: u32, a: u32, b: u32) {
         self.asm.load(wide, Reg::Rax, a);
@@ -606,6 +651,100 @@ impl Translator {
         self.asm.store(dst, if remainder { Reg::Rdx } else { Reg::Rax });
     }
 
+    /// Traps unless the `rcx` bytes from the address in `start` are in memory.
+    /// `lea` is the instruction computing `start + rcx` into `rdi`.
+    fn check_range(&mut self, lea: &[u8]) {
+        self.asm.bytes(lea);
+        self.asm.bytes(&[0x4C, 0x39, 0xEF]); // cmp rdi, r13
+        self.trap_if(Cond::Above, OUT_OF_BOUNDS);
+    }
+
+    /// The operands are destination, source and length, in slots from `at`.
+    fn memory_copy(&mut self, at: u32) {
+        self.asm.load(false, Reg::Rax, at);
+        self.asm.load(false, Reg::Rdx, at + 1);
+        self.asm.load(false, Reg::Rcx, at + 2);
+        self.check_range(&[0x48, 0x8D, 0x3C, 0x08]); // lea rdi, [rax + rcx]
+        self.check_range(&[0x48, 0x8D, 0x3C, 0x0A]); // lea rdi, [rdx + rcx]
+        self.asm.bytes(&[0x49, 0x8D, 0x3C, 0x04]); // lea rdi, [r12 + rax]
+        self.asm.bytes(&[0x49, 0x8D, 0x34, 0x14]); // lea rsi, [r12 + rdx]
+        self.asm.bytes(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+        let backwards = self.asm.jump_if(Cond::Above);
+        self.asm.bytes(&[0xF3, 0xA4]); // rep movsb
+        let done = self.asm.jump();
+
+        // Moving up in memory: copy from the end, so that overlapping bytes are
+        // read before they are written. Eight at a time, then the rest.
+        let here = self.asm.here();
+        self.asm.patch(backwards, here);
+        let words = self.asm.here();
+        self.asm.bytes(&[0x48, 0x83, 0xF9, 0x08]); // cmp rcx, 8
+        let to_bytes = self.asm.jump_if(Cond::Below);
+        self.asm.bytes(&[0x48, 0x83, 0xE9, 0x08]); // sub rcx, 8
+        self.asm.bytes(&[0x48, 0x8B, 0x04, 0x0E]); // mov rax, [rsi + rcx]
+        self.asm.bytes(&[0x48, 0x89, 0x04, 0x0F]); // mov [rdi + rcx], rax
+        let again = self.asm.jump();
+        self.asm.patch(again, words);
+        let bytes = self.asm.here();
+        self.asm.patch(to_bytes, bytes);
+        self.asm.bytes(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+        let finished = self.asm.jump_if(Cond::Equal);
+        self.asm.bytes(&[0x48, 0xFF, 0xC9]); // dec rcx
+        self.asm.bytes(&[0x8A, 0x04, 0x0E]); // mov al, [rsi + rcx]
+        self.asm.bytes(&[0x88, 0x04, 0x0F]); // mov [rdi + rcx], al
+        let again = self.asm.jump();
+        self.asm.patch(again, bytes);
+
+        let here = self.asm.here();
+        self.asm.patch(done, here);
+        self.asm.patch(finished, here);
+    }
+
+    /// The operands are destination, value and length, in slots from `at`.
+    fn memory_fill(&mut self, at: u32) {
+        self.asm.load(false, Reg::Rax, at);
+        self.asm.load(false, Reg::Rdx, at + 1);
+        self.asm.load(false, Reg::Rcx, at + 2);
+        self.check_range(&[0x48, 0x8D, 0x3C, 0x08]); // lea rdi, [rax + rcx]
+        self.asm.bytes(&[0x49, 0x8D, 0x3C, 0x04]); // lea rdi, [r12 + rax]
+        self.asm.bytes(&[0x89, 0xD0]); // mov eax, edx
+        self.asm.bytes(&[0xF3, 0xAA]); // rep stosb
+    }
+
+    /// Has the run loop do what compiled code cannot.
+    fn runtime_op(&mut self, op: &Op) {
+        self.argument_address(0);
+        self.asm.env_store_rdi(ENV_ARGS);
+        self.asm.env_constant(ENV_KIND, RUNTIME);
+        self.asm.env_constant(ENV_INDEX, self.runtime_ops.len() as u32);
+        self.runtime_ops.push(op.clone());
+        let hole = self.asm.call();
+        self.suspends.push(hole);
+        self.check_status();
+    }
+
+    /// `bsf` gives the index of the lowest set bit, but nothing for zero.
+    fn trailing_zeros(&mut self, wide: bool, dst: u32, a: u32) {
+        self.asm.slot_op(wide, &[0x0F, 0xBC], Reg::Rax, a); // bsf
+        self.asm.bytes(&[0xB9]); // mov ecx, width
+        self.asm.bytes(&(if wide { 64u32 } else { 32 }).to_le_bytes());
+        self.asm.width(wide);
+        self.asm.bytes(&[0x0F, 0x44, 0xC1]); // cmovz eax, ecx
+        self.asm.store(dst, Reg::Rax);
+    }
+
+    fn population_count(&mut self, wide: bool, dst: u32, a: u32) {
+        self.asm.bytes(&[0xF3]); // the prefix has to come before REX.W
+        self.asm.slot_op(wide, &[0x0F, 0xB8], Reg::Rax, a); // popcnt
+        self.asm.store(dst, Reg::Rax);
+    }
+
+    /// `movsx` from the low byte, word or double word of a slot.
+    fn sign_extend(&mut self, wide: bool, opcode: &[u8], dst: u32, a: u32) {
+        self.asm.slot_op(wide, opcode, Reg::Rax, a);
+        self.asm.store(dst, Reg::Rax);
+    }
+
     /// `bsr` gives the index of the highest set bit, but nothing for zero, which
     /// is given -1 so that the subtraction yields the width.
     fn leading_zeros(&mut self, wide: bool, dst: u32, a: u32) {
@@ -655,7 +794,11 @@ impl Translator {
     }
 
     fn op(&mut self, op: &Op, results: usize) -> Option<()> {
+        use Comparison as C;
         use Cond::*;
+        if !cpu_has(op) {
+            return None;
+        }
         const ADD: &[u8] = &[0x03];
         const SUB: &[u8] = &[0x2B];
         const MUL: &[u8] = &[0x0F, 0xAF];
@@ -728,6 +871,26 @@ impl Translator {
                 self.asm.store(dst, Reg::Rax);
             }
 
+            Op::MemorySize { dst } => {
+                self.asm.bytes(&[0x4C, 0x89, 0xE8]); // mov rax, r13
+                self.asm.bytes(&[0x48, 0xC1, 0xE8, 0x10]); // shr rax, 16: bytes to pages
+                self.asm.store(dst, Reg::Rax);
+            }
+            Op::MemoryGrow { .. }
+            | Op::MemoryInit { .. }
+            | Op::DataDrop(_)
+            | Op::TableGet { .. }
+            | Op::TableSet { .. }
+            | Op::TableSize { .. }
+            | Op::TableGrow { .. }
+            | Op::TableFill { .. }
+            | Op::TableCopy { .. }
+            | Op::TableInit { .. }
+            | Op::ElemDrop(_)
+            | Op::RefFunc { .. } => self.runtime_op(op),
+            Op::RefIsNull { dst, src } => self.equals_zero(true, dst, src),
+            Op::MemoryCopy { at } => self.memory_copy(at),
+            Op::MemoryFill { at } => self.memory_fill(at),
             Op::GlobalGet { dst, global } => {
                 self.global_address(global);
                 self.asm.bytes(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
@@ -851,7 +1014,86 @@ impl Translator {
                 self.asm.slot_op(true, &[0x63], Reg::Rax, a); // movsxd
                 self.asm.store(dst, Reg::Rax);
             }
-            _ => return None,
+            Op::F32Add { dst, a, b } => self.float_binary(false, float::ADD, dst, a, b),
+            Op::F32Sub { dst, a, b } => self.float_binary(false, float::SUB, dst, a, b),
+            Op::F32Mul { dst, a, b } => self.float_binary(false, float::MUL, dst, a, b),
+            Op::F32Div { dst, a, b } => self.float_binary(false, float::DIV, dst, a, b),
+            Op::F32Sqrt { dst, a } => self.square_root(false, dst, a),
+            Op::F32Nearest { dst, a } => self.round(false, float::NEAREST, dst, a),
+            Op::F32Floor { dst, a } => self.round(false, float::FLOOR, dst, a),
+            Op::F32Ceil { dst, a } => self.round(false, float::CEIL, dst, a),
+            Op::F32Trunc { dst, a } => self.round(false, float::TRUNC, dst, a),
+            Op::F32Min { dst, a, b } => self.min_max(false, false, dst, a, b),
+            Op::F32Max { dst, a, b } => self.min_max(false, true, dst, a, b),
+            Op::F32Abs { dst, a } => self.sign_bit(false, false, dst, a),
+            Op::F32Neg { dst, a } => self.sign_bit(false, true, dst, a),
+            Op::F32Copysign { dst, a, b } => self.copy_sign(false, dst, a, b),
+            Op::F32Eq { dst, a, b } => self.float_compare(false, C::Eq, dst, a, b),
+            Op::F32Ne { dst, a, b } => self.float_compare(false, C::Ne, dst, a, b),
+            Op::F32Lt { dst, a, b } => self.float_compare(false, C::Lt, dst, a, b),
+            Op::F32Gt { dst, a, b } => self.float_compare(false, C::Gt, dst, a, b),
+            Op::F32Le { dst, a, b } => self.float_compare(false, C::Le, dst, a, b),
+            Op::F32Ge { dst, a, b } => self.float_compare(false, C::Ge, dst, a, b),
+            Op::F64Add { dst, a, b } => self.float_binary(true, float::ADD, dst, a, b),
+            Op::F64Sub { dst, a, b } => self.float_binary(true, float::SUB, dst, a, b),
+            Op::F64Mul { dst, a, b } => self.float_binary(true, float::MUL, dst, a, b),
+            Op::F64Div { dst, a, b } => self.float_binary(true, float::DIV, dst, a, b),
+            Op::F64Sqrt { dst, a } => self.square_root(true, dst, a),
+            Op::F64Nearest { dst, a } => self.round(true, float::NEAREST, dst, a),
+            Op::F64Floor { dst, a } => self.round(true, float::FLOOR, dst, a),
+            Op::F64Ceil { dst, a } => self.round(true, float::CEIL, dst, a),
+            Op::F64Trunc { dst, a } => self.round(true, float::TRUNC, dst, a),
+            Op::F64Min { dst, a, b } => self.min_max(true, false, dst, a, b),
+            Op::F64Max { dst, a, b } => self.min_max(true, true, dst, a, b),
+            Op::F64Abs { dst, a } => self.sign_bit(true, false, dst, a),
+            Op::F64Neg { dst, a } => self.sign_bit(true, true, dst, a),
+            Op::F64Copysign { dst, a, b } => self.copy_sign(true, dst, a, b),
+            Op::F64Eq { dst, a, b } => self.float_compare(true, C::Eq, dst, a, b),
+            Op::F64Ne { dst, a, b } => self.float_compare(true, C::Ne, dst, a, b),
+            Op::F64Lt { dst, a, b } => self.float_compare(true, C::Lt, dst, a, b),
+            Op::F64Gt { dst, a, b } => self.float_compare(true, C::Gt, dst, a, b),
+            Op::F64Le { dst, a, b } => self.float_compare(true, C::Le, dst, a, b),
+            Op::F64Ge { dst, a, b } => self.float_compare(true, C::Ge, dst, a, b),
+            Op::F32ConvertI32S { dst, a } => self.int_to_float(false, Int::I32, dst, a),
+            Op::F32ConvertI32U { dst, a } => self.int_to_float(false, Int::U32, dst, a),
+            Op::F32ConvertI64S { dst, a } => self.int_to_float(false, Int::I64, dst, a),
+            Op::F32ConvertI64U { dst, a } => self.int_to_float(false, Int::U64, dst, a),
+            Op::F64ConvertI32S { dst, a } => self.int_to_float(true, Int::I32, dst, a),
+            Op::F64ConvertI32U { dst, a } => self.int_to_float(true, Int::U32, dst, a),
+            Op::F64ConvertI64S { dst, a } => self.int_to_float(true, Int::I64, dst, a),
+            Op::F64ConvertI64U { dst, a } => self.int_to_float(true, Int::U64, dst, a),
+            Op::I32TruncF32S { dst, a } => self.truncate(false, Int::I32, dst, a),
+            Op::I32TruncSatF32S { dst, a } => self.truncate_saturating(false, Int::I32, dst, a),
+            Op::I32TruncF32U { dst, a } => self.truncate(false, Int::U32, dst, a),
+            Op::I32TruncSatF32U { dst, a } => self.truncate_saturating(false, Int::U32, dst, a),
+            Op::I32TruncF64S { dst, a } => self.truncate(true, Int::I32, dst, a),
+            Op::I32TruncSatF64S { dst, a } => self.truncate_saturating(true, Int::I32, dst, a),
+            Op::I32TruncF64U { dst, a } => self.truncate(true, Int::U32, dst, a),
+            Op::I32TruncSatF64U { dst, a } => self.truncate_saturating(true, Int::U32, dst, a),
+            Op::I64TruncF32S { dst, a } => self.truncate(false, Int::I64, dst, a),
+            Op::I64TruncSatF32S { dst, a } => self.truncate_saturating(false, Int::I64, dst, a),
+            Op::I64TruncF32U { dst, a } => self.truncate(false, Int::U64, dst, a),
+            Op::I64TruncSatF32U { dst, a } => self.truncate_saturating(false, Int::U64, dst, a),
+            Op::I64TruncF64S { dst, a } => self.truncate(true, Int::I64, dst, a),
+            Op::I64TruncSatF64S { dst, a } => self.truncate_saturating(true, Int::I64, dst, a),
+            Op::I64TruncF64U { dst, a } => self.truncate(true, Int::U64, dst, a),
+            Op::I64TruncSatF64U { dst, a } => self.truncate_saturating(true, Int::U64, dst, a),
+            Op::F32DemoteF64 { dst, a } => self.change_precision(false, dst, a),
+            Op::F64PromoteF32 { dst, a } => self.change_precision(true, dst, a),
+            Op::I32ReinterpretF32 { dst, a } | Op::F32ReinterpretI32 { dst, a } => {
+                self.asm.load(false, Reg::Rax, a);
+                self.asm.store(dst, Reg::Rax);
+            }
+            Op::I64ReinterpretF64 { dst, a } | Op::F64ReinterpretI64 { dst, a } => self.asm.copy(dst, a),
+            Op::I32Ctz { dst, a } => self.trailing_zeros(false, dst, a),
+            Op::I64Ctz { dst, a } => self.trailing_zeros(true, dst, a),
+            Op::I32Popcnt { dst, a } => self.population_count(false, dst, a),
+            Op::I64Popcnt { dst, a } => self.population_count(true, dst, a),
+            Op::I32Extend8S { dst, a } => self.sign_extend(false, &[0x0F, 0xBE], dst, a),
+            Op::I32Extend16S { dst, a } => self.sign_extend(false, &[0x0F, 0xBF], dst, a),
+            Op::I64Extend8S { dst, a } => self.sign_extend(true, &[0x0F, 0xBE], dst, a),
+            Op::I64Extend16S { dst, a } => self.sign_extend(true, &[0x0F, 0xBF], dst, a),
+            Op::I64Extend32S { dst, a } => self.sign_extend(true, &[0x63], dst, a),
         }
         Some(())
     }
