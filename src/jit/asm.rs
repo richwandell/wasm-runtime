@@ -43,11 +43,20 @@ impl Cond {
     pub(super) fn negate(self) -> Cond {
         use Cond::*;
         match self {
+            Overflow => unreachable!("not needed"),
             Below => AboveEqual,
             AboveEqual => Below,
+            Equal => NotEqual,
+            NotEqual => Equal,
             BelowEqual => Above,
             Above => BelowEqual,
-            _ => unreachable!("not needed"),
+            Sign => unreachable!("not needed"),
+            Parity => NotParity,
+            NotParity => Parity,
+            Less => GreaterEqual,
+            GreaterEqual => Less,
+            LessEqual => Greater,
+            Greater => LessEqual,
         }
     }
 }

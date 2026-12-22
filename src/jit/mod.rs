@@ -1,6 +1,7 @@
 //! A baseline compiler from `Op`s to x86-64. Each op becomes a few instructions
-//! that work on the frame slots in memory. The only optimisation is that a
-//! function's most used locals are kept in registers.
+//! that work on the frame slots in memory. There are two optimisations: a
+//! function's most used locals are kept in registers, and short sequences of
+//! ops are fused (see `fuse.rs`).
 //!
 //! Every op is handled. A function is left to the interpreter only if its frame
 //! is very large, or the CPU lacks SSE4.1 or POPCNT and the function needs it.
@@ -23,8 +24,9 @@
 
 mod asm;
 mod float;
+mod fuse;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use memmap2::{Mmap, MmapMut};
@@ -498,20 +500,20 @@ fn weights(ops: &[Op]) -> Vec<u64> {
 /// `None` if the function uses something unsupported.
 ///
 /// Translates twice: once to count how the slots are used, and again with the
-/// busiest locals in registers.
+/// busiest slots in registers.
 fn translate(f: &CompiledFunc, runtime_ops: &mut Vec<Op>) -> Option<Body> {
     let weights = weights(&f.ops);
     let before = runtime_ops.len();
     let (_, uses) = emit(f, runtime_ops, &weights, vec![])?;
     runtime_ops.truncate(before);
 
-    let mut locals: Vec<(u64, u32)> = (0..(f.params + f.locals) as u32)
+    let mut slots: Vec<(u64, u32)> = (0..f.frame_size as u32)
         .filter_map(|slot| uses.get(&slot).map(|&n| (n, slot)))
         // Fewer uses would not repay saving and restoring around calls.
         .filter(|&(n, _)| n > 2)
         .collect();
-    locals.sort_by_key(|&(n, slot)| (std::cmp::Reverse(n), slot));
-    let pinned = locals.iter().zip(asm::PINNABLE).map(|(&(_, slot), r)| (slot, r)).collect();
+    slots.sort_by_key(|&(n, slot)| (std::cmp::Reverse(n), slot));
+    let pinned = slots.iter().zip(asm::PINNABLE).map(|(&(_, slot), r)| (slot, r)).collect();
     emit(f, runtime_ops, &weights, pinned).map(|(body, _)| body)
 }
 
@@ -562,11 +564,18 @@ fn emit(
     t.asm.pinned = pinned;
     t.asm.reload_all();
 
+    let jumped_to: HashSet<usize> =
+        f.ops.iter().flat_map(targets).map(|t| t as usize).collect();
     let mut starts = Vec::with_capacity(f.ops.len());
-    for (op, &weight) in f.ops.iter().zip(weights) {
-        t.asm.weight = weight;
+    while starts.len() < f.ops.len() {
+        let at = starts.len();
+        t.asm.weight = weights[at];
         starts.push(t.asm.here());
-        t.op(op, f.results)?;
+        match t.fuse(&f.ops[at..], at, &jumped_to, f.params + f.locals) {
+            // The ops fused into this one are never jumped to.
+            Some(count) => starts.resize(at + count, t.asm.here()),
+            None => t.op(&f.ops[at], f.results)?,
+        }
     }
 
     // Normal exit: add r14, 1; xor eax, eax
@@ -860,13 +869,14 @@ impl Translator<'_> {
         for hole in slow {
             self.asm.patch(hole, here);
         }
+        // Read first: the index may be in `rdi`, which the address goes into.
+        self.asm.load(false, Reg::Rax, index);
+        self.asm.env_store_eax(ENV_ELEMENT);
         self.argument_address(base);
         self.asm.env_store_rdi(ENV_ARGS);
         self.asm.env_constant(ENV_KIND, INDIRECT);
         self.asm.env_constant(ENV_INDEX, type_index);
         self.asm.env_constant(ENV_TABLE, table);
-        self.asm.load(false, Reg::Rax, index);
-        self.asm.env_store_eax(ENV_ELEMENT);
         let hole = self.asm.call();
         self.suspends.push(hole);
         self.check_status();
