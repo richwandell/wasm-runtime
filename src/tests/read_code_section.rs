@@ -3,12 +3,13 @@ use crate::sections::Section;
 
 #[test]
 fn test_add() {
-    use crate::instructions::Inst::{End, I32Add, LocalGet, Unreachable};
+    use crate::numeric::NumOp;
+    use crate::instructions::Inst::{Num, End, LocalGet};
 
     let section_bytes = vec![
         0x1, // 1 code section
         0x7, // size of code section
-        0x0, // trap
+        0x0, // no local declarations
         0x20, // local.get
         0x0, // local index 0
         0x20, // local.get
@@ -17,16 +18,16 @@ fn test_add() {
         0xB // end
     ];
 
-    let section = read_code_section(section_bytes);
+    let section = read_code_section(section_bytes).unwrap();
 
     let expected = Section::Code {
         codes: vec![
             Code {
+                locals: vec![],
                 instructions: vec![
-                    Unreachable,
                     LocalGet { x: 0 },
                     LocalGet { x: 1 },
-                    I32Add,
+                    Num(NumOp::I32Add),
                     End
                 ]
             }
@@ -39,12 +40,13 @@ fn test_add() {
 
 #[test]
 fn test_add_sub() {
-    use crate::instructions::Inst::{End, I32Add, LocalGet, Unreachable, F32Sub};
+    use crate::numeric::NumOp;
+    use crate::instructions::Inst::{Num, End, LocalGet};
 
     let section_bytes = vec![
         0x2, // two code sections
         0x7, // size of code section
-        0x0, // trap
+        0x0, // no local declarations
         0x20, // local get
         0x0, // index
         0x20, // local get
@@ -52,7 +54,7 @@ fn test_add_sub() {
         0x6A, // i32.add
         0xB, // end
         0x7, // size of code section
-        0x0, // trap
+        0x0, // no local declarations
         0x20, // local get
         0x0, // index
         0x20, // local get
@@ -61,25 +63,25 @@ fn test_add_sub() {
         0xB // end
     ];
 
-    let section = read_code_section(section_bytes);
+    let section = read_code_section(section_bytes).unwrap();
 
     let expected = Section::Code {
         codes: vec![
             Code {
+                locals: vec![],
                 instructions: vec![
-                    Unreachable,
                     LocalGet { x: 0 },
                     LocalGet { x: 1 },
-                    I32Add,
+                    Num(NumOp::I32Add),
                     End
                 ]
             },
             Code {
+                locals: vec![],
                 instructions: vec![
-                    Unreachable,
                     LocalGet { x: 0 },
                     LocalGet { x: 1 },
-                    F32Sub,
+                    Num(NumOp::F32Sub),
                     End
                 ]
             }
@@ -91,12 +93,12 @@ fn test_add_sub() {
 
 #[test]
 fn test_br_table() {
-    use crate::instructions::Inst::{End, I32Add, LocalGet, Unreachable, F32Sub, I32Const, BrTable};
+    use crate::instructions::Inst::{End, I32Const, BrTable};
 
     let section_bytes = vec![
         0x1, // one code section
         0x7, // size of code section
-        0x0, // trap
+        0x0, // no local declarations
         0x41, // i32.const
         0x1, // 1
         0xE, // br_table
@@ -105,15 +107,15 @@ fn test_br_table() {
         0xB // end
     ];
 
-    let section = read_code_section(section_bytes);
+    let section = read_code_section(section_bytes).unwrap();
 
     println!("{:#?}", section);
 
     let expected = Section::Code {
         codes: vec![
             Code {
+                locals: vec![],
                 instructions: vec![
-                    Unreachable,
                     I32Const { n: 1 },
                     BrTable {
                         labels: vec![],
@@ -130,13 +132,14 @@ fn test_br_table() {
 
 #[test]
 fn test_read_zero_page() {
-    use crate::instructions::Inst::{Drop, Loop, LocalSet, I32LtS, End, I32Add, LocalGet, Unreachable, Block, I32Const, BrTable, BrIf, Br, I32Eq, If};
+    use crate::numeric::NumOp;
+    use crate::instructions::Inst::{Num, Drop, Loop, LocalSet, End, LocalGet, Block, I32Const, BrTable, BrIf, Br, If};
     use crate::instructions::BlockType::{Empty};
 
     let section_bytes = vec![
         0x3, // three code sections
         0x13, // size of code section
-        0x0, // trap
+        0x0, // no local declarations
         0x2, // block
         0x40, // block type empty
         0x20, // local.get
@@ -157,14 +160,14 @@ fn test_read_zero_page() {
         0x0, 0x0, 0xB
     ];
 
-    let section = read_code_section(section_bytes);
+    let section = read_code_section(section_bytes).unwrap();
 
     println!("{:#X?}", section);
     let expected = Section::Code {
         codes: vec![
             Code {
+                locals: vec![],
                 instructions: vec![
-                    Unreachable,
                     Block {
                         block_type: Empty,
                     },
@@ -174,7 +177,7 @@ fn test_read_zero_page() {
                     I32Const {
                         n: 0x64,
                     },
-                    I32Eq,
+                    Num(NumOp::I32Eq),
                     If {
                         block_type: Empty,
                     },
@@ -191,8 +194,8 @@ fn test_read_zero_page() {
                 ],
             },
             Code {
+                locals: vec![],
                 instructions: vec![
-                    Unreachable,
                     Loop {
                         block_type: Empty,
                     },
@@ -202,7 +205,7 @@ fn test_read_zero_page() {
                     I32Const {
                         n: 0x1,
                     },
-                    I32Add,
+                    Num(NumOp::I32Add),
                     LocalSet {
                         x: 0x0,
                     },
@@ -216,7 +219,7 @@ fn test_read_zero_page() {
                     I32Const {
                         n: 0xA,
                     },
-                    I32LtS,
+                    Num(NumOp::I32LtS),
                     BrIf {
                         l: 0x0,
                     },
@@ -225,8 +228,8 @@ fn test_read_zero_page() {
                 ],
             },
             Code {
+                locals: vec![],
                 instructions: vec![
-                    Unreachable,
                     I32Const {
                         n: 0x1,
                     },

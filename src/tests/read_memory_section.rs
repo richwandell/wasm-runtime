@@ -5,7 +5,7 @@ use crate::sections::Section;
 fn test_single_with_limit() {
 
     let section_bytes = vec![0x1, 0x1, 0x2, 0x5];
-    let section = read_memory_section(section_bytes);
+    let section = read_memory_section(section_bytes).unwrap();
 
     let expected = Section::Memory {
         memories: vec![

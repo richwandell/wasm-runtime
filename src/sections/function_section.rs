@@ -1,21 +1,15 @@
-use std::io::Cursor;
-
+use crate::error::Result;
 use crate::sections::Section;
-use crate::utils::JustRead;
+use crate::utils::Reader;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Function {
     pub(crate) type_index: usize,
 }
 
-pub(crate) fn read_function_section(section_rest: Vec<u8>) -> Section {
-    let mut section_cursor = Cursor::new(&section_rest);
-    let number_of_functions = section_cursor.leb_read();
-    let mut functions = vec![];
-    for _ in 0..number_of_functions {
-        functions.push(Function {
-            type_index: section_cursor.leb_read() as usize
-        })
-    }
-    Section::Function { functions }
+pub(crate) fn read_function_section(section_rest: Vec<u8>) -> Result<Section> {
+    let mut r = Reader::new(&section_rest);
+    let functions = r.vec(|r| Ok(Function { type_index: r.u32()? as usize }))?;
+    r.finish()?;
+    Ok(Section::Function { functions })
 }

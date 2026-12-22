@@ -5,7 +5,7 @@ use crate::sections::Section;
 #[test]
 fn test_single_function() {
     let section_bytes = vec![0x1, 0x3, 0x61, 0x64, 0x64, 0x0, 0x0];
-    let section = read_export_section(section_bytes);
+    let section = read_export_section(section_bytes).unwrap();
 
     let expected = Section::Export {
         exports: vec![Export {
@@ -27,7 +27,7 @@ fn test_two_functions() {
         0x0, 0x1, // function with id 1
     ];
 
-    let section = read_export_section(section_bytes);
+    let section = read_export_section(section_bytes).unwrap();
 
     let expected = Section::Export {
         exports: vec![
@@ -56,7 +56,7 @@ fn test_three_exports_with_memory() {
         0x6, 0x6D, 0x65, 0x6D, 0x6F, 0x72, 0x79, // memory
         0x2, 0x0, // memory with id 0
     ];
-    let section = read_export_section(section_bytes);
+    let section = read_export_section(section_bytes).unwrap();
 
     let expected = Section::Export {
         exports: vec![
@@ -81,7 +81,7 @@ fn test_three_exports_with_memory() {
 #[test]
 fn test_global() {
     let section_bytes = vec![0x1, 0xA, 0x74, 0x68, 0x65, 0x5F, 0x67, 0x6C, 0x6F, 0x62, 0x61, 0x6C, 0x3, 0x0];
-    let section = read_export_section(section_bytes);
+    let section = read_export_section(section_bytes).unwrap();
 
     let expected = Section::Export {
         exports: vec![
@@ -98,7 +98,7 @@ fn test_global() {
 #[test]
 fn test_table() {
     let section_bytes = vec![0x1, 0x9, 0x74, 0x68, 0x65, 0x5F, 0x74, 0x61, 0x62, 0x6C, 0x65, 0x1, 0x0];
-    let section = read_export_section(section_bytes);
+    let section = read_export_section(section_bytes).unwrap();
 
     let expected = Section::Export {
         exports: vec![

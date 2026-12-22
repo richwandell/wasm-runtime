@@ -1,5 +1,18 @@
 #[macro_export]
 macro_rules! num_enum {
+    // Non panicking conversion, for bytes that come from untrusted input.
+    (@from_byte $name:ident [$($keys:tt)*]) => {
+        impl $name {
+            #[allow(dead_code)]
+            pub(crate) fn from_byte(v: u8) -> Option<Self> {
+                match v {
+                    $(x if x == $name::$keys as u8 => Some($name::$keys)),*,
+                    _ => None
+                }
+            }
+        }
+    };
+
     ($name:ident $type:ident [$($keys:tt)*] $impl:ident) => {
         impl From<$type> for $name {
             fn from(v: $type) -> Self {
@@ -27,21 +40,23 @@ macro_rules! num_enum {
     };
 
     ($name:ident {$($keys:tt=$vals:tt),*} ) => {
-        #[derive(Clone, Debug, Eq, PartialEq)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[repr(u8)]
-        pub(crate) enum $name {
+        pub enum $name {
             $($keys = $vals),*
         }
         num_enum! {$name [$($keys)*]}
+        num_enum! {@from_byte $name [$($keys)*]}
     };
 
     ($name:ident {$($keys:tt),*} ) => {
-        #[derive(Clone, Debug, Eq, PartialEq)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[repr(u8)]
-        pub(crate) enum $name {
+        pub enum $name {
             $($keys),*
         }
         num_enum! {$name [$($keys)*]}
+        num_enum! {@from_byte $name [$($keys)*]}
     };
 }
 

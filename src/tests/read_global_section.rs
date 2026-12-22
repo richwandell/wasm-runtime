@@ -16,7 +16,7 @@ fn test_global_i32_const() {
         0xB, // end
     ];
 
-    let section = read_global_section(section_bytes);
+    let section = read_global_section(section_bytes).unwrap();
 
     let expected = Section::Global {
         globals: vec![
@@ -53,7 +53,7 @@ fn test_global_mutable_i32_const() {
         0xB, // end
     ];
 
-    let section = read_global_section(section_bytes);
+    let section = read_global_section(section_bytes).unwrap();
 
     let expected = Section::Global {
         globals: vec![

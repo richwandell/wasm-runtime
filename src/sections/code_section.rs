@@ -1,39 +1,43 @@
-use std::io::{Cursor, Read};
-use crate::instructions::{get_inst, Inst};
-
+use crate::error::{malformed, Result};
+use crate::instructions::{read_instruction, Inst};
 use crate::sections::Section;
-use crate::utils::JustRead;
+use crate::types::ValueType;
+use crate::utils::Reader;
+
+/// Upper bound on declared locals, so a tiny module cannot demand gigabytes.
+const MAX_LOCALS: u64 = 100_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Code {
+    /// Declared locals (not including parameters), run length encoded.
+    pub(crate) locals: Vec<(u32, ValueType)>,
     pub(crate) instructions: Vec<Inst>,
 }
 
-pub(crate) fn read_code_section(section_rest: Vec<u8>) -> Section {
-    let mut section_cursor = Cursor::new(&section_rest);
-    let number_of_code_sections = section_cursor.leb_read();
-
-    let mut code_sections = vec![];
-
-    for _ in 0..number_of_code_sections {
-        let code_section_size = section_cursor.leb_read();
-        let mut instructions = vec![];
-        let code_section_bytes = &section_cursor.just_read(code_section_size as usize);
-        let mut code_section_cursor = Cursor::new(code_section_bytes);
-
-        loop {
-            let mut instruction_buffer = vec![0; 1];
-            if let Err(_) = code_section_cursor.read_exact(&mut instruction_buffer) {
-                break;
-            }
-            instructions.push(get_inst(instruction_buffer[0], &mut code_section_cursor));
+pub(crate) fn read_code_section(section_rest: Vec<u8>) -> Result<Section> {
+    let mut r = Reader::new(&section_rest);
+    let codes = r.vec(|r| {
+        let size = r.u32()? as usize;
+        let mut body = Reader::new(r.just_read(size)?);
+        let locals = body.vec(|b| Ok((b.u32()?, b.value_type()?)))?;
+        if locals.iter().map(|(n, _)| *n as u64).sum::<u64>() > MAX_LOCALS {
+            return malformed("too many locals");
         }
-        code_sections.push(Code {
-            instructions
-        })
-    }
-
-    Section::Code {
-        codes: code_sections
-    }
+        let mut instructions = vec![];
+        // The body's own `end` closes the first level.
+        let mut depth = 1usize;
+        while depth > 0 {
+            let instruction = read_instruction(&mut body)?;
+            match instruction {
+                Inst::Block { .. } | Inst::Loop { .. } | Inst::If { .. } => depth += 1,
+                Inst::End => depth -= 1,
+                _ => {}
+            }
+            instructions.push(instruction);
+        }
+        body.finish()?;
+        Ok(Code { locals, instructions })
+    })?;
+    r.finish()?;
+    Ok(Section::Code { codes })
 }

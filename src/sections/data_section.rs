@@ -1,8 +1,9 @@
-use std::io::{Cursor};
-use crate::instructions::{get_inst, Inst};
+use std::convert::TryFrom;
+use crate::error::{malformed, Result};
+use crate::instructions::{read_expression, Inst};
 use crate::num_enum;
 use crate::sections::Section;
-use crate::utils::JustRead;
+use crate::utils::Reader;
 
 num_enum! {DataSegmentMode {
     ActiveWithExpression = 0x0,
@@ -14,50 +15,38 @@ num_enum! {DataSegmentMode {
 pub(crate) enum Data {
     ActiveExpression {
         expression: Vec<Inst>,
-        data_string: Vec<u8>
+        data_string: Vec<u8>,
     },
     Passive {
-        data_string: Vec<u8>
+        data_string: Vec<u8>,
     },
-    ActiveMemoryOffset
+    ActiveSpecified {
+        memory: u32,
+        expression: Vec<Inst>,
+        data_string: Vec<u8>,
+    },
 }
 
-pub(crate) fn read_data_section(section_rest: Vec<u8>) -> Section {
-    let mut section_cursor = Cursor::new(&section_rest);
-    let number_of_datas = section_cursor.leb_read();
-    let mut segments = vec![];
-    for _ in 0..number_of_datas {
-        segments.push(match DataSegmentMode::from(section_cursor.just_read(1)[0]) {
-            DataSegmentMode::ActiveWithExpression => {
-                let mut expression = vec![];
-                loop {
-                    let instruction = get_inst(section_cursor.just_read(1)[0], &mut section_cursor);
-                    match instruction {
-                        Inst::End => {
-                            expression.push(instruction);
-                            break;
-                        },
-                        _ => {
-                            expression.push(instruction);
-                        }
-                    }
-                }
-                let string_length = section_cursor.just_read(1)[0] as usize;
-                Data::ActiveExpression {
-                    expression,
-                    data_string: section_cursor.just_read(string_length)
-                }
+pub(crate) fn read_data_section(section_rest: Vec<u8>) -> Result<Section> {
+    let mut r = Reader::new(&section_rest);
+    let segments = r.vec(|r| {
+        let mode = r.u32()?;
+        Ok(match u8::try_from(mode).ok().and_then(DataSegmentMode::from_byte) {
+            Some(DataSegmentMode::ActiveWithExpression) => Data::ActiveExpression {
+                expression: read_expression(r)?,
+                data_string: r.byte_vec()?,
             },
-            DataSegmentMode::Passive => {
-                let string_length = section_cursor.just_read(1)[0] as usize;
-                Data::Passive {
-                    data_string: section_cursor.just_read(string_length)
-                }
+            Some(DataSegmentMode::Passive) => Data::Passive {
+                data_string: r.byte_vec()?,
             },
-            DataSegmentMode::ActiveSpecified => {
-                Data::ActiveMemoryOffset
-            }
-        });
-    }
-    Section::Data { segments }
+            Some(DataSegmentMode::ActiveSpecified) => Data::ActiveSpecified {
+                memory: r.u32()?,
+                expression: read_expression(r)?,
+                data_string: r.byte_vec()?,
+            },
+            None => return malformed("malformed data segment kind"),
+        })
+    })?;
+    r.finish()?;
+    Ok(Section::Data { segments })
 }

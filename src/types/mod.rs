@@ -10,7 +10,9 @@ num_enum! {ValueType {
     ExternRef = 0x6F
 }}
 
-num_enum! {Bool {
-    No = 0x0,
-    Yes = 0x1
-}}
+/// The signature of a function.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FuncType {
+    pub params: Vec<ValueType>,
+    pub results: Vec<ValueType>,
+}

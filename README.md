@@ -6,50 +6,87 @@ maybe a few videos and talks on how wasm works.
 
 ![Build Status](https://github.com/richwandell/wasm-runtime/actions/workflows/rust.yml/badge.svg)
 
+# Usage
+
+```sh
+cargo build --release
+
+# run a WASI command module (anything built for wasm32-wasi)
+./target/release/wasm-runtime wasm/hello-world.wasm
+./target/release/wasm-runtime --env KEY=value program.wasm arg1 arg2
+
+# call a single exported function
+./target/release/wasm-runtime --invoke add wasm/add.wasm 2 3
+```
+
+As a library:
+
+```rust
+use wasm_runtime::{Linker, Module, Store, Value};
+
+let module = Module::from_bytes(&std::fs::read("wasm/add.wasm")?)?;
+let mut store = Store::new();
+let instance = Linker::new().instantiate(&mut store, &module)?;
+let result = store.invoke_export(instance, "add", &[Value::I32(2), Value::I32(3)])?;
+```
+
+Host functions are created with `Store::host_func` and made importable with
+`Linker::define`.
+
+`--jit` compiles functions to x86-64 machine code before running them. It only
+handles integer arithmetic, control flow, direct calls, globals, loads and
+stores so far, so functions that use floating point maths, division, indirect
+calls and so on are still interpreted.
+
+```sh
+./target/release/wasm-runtime --jit --invoke fib fib.wasm 32
+```
+
+# How it works
+
+1. `src/sections/` and `src/instructions.rs` decode the binary.
+2. `src/compile.rs` type checks the module and turns each function into a flat
+   list of register-style ops: branch targets are already worked out, and each
+   op names the stack-frame slots it reads and writes.
+3. `src/runtime/` instantiates modules and interprets those ops.
+4. `src/numeric.rs` has one table row per numeric, load and store instruction.
+5. `src/wasi.rs` implements the WASI host functions.
+6. `src/jit/` is the baseline compiler from ops to x86-64.
+
+# Tests
+
+```sh
+cargo test
+```
+
+The official spec tests are not part of this repo. To run them:
+
+```sh
+git clone --depth 1 --branch wg-2.0 https://github.com/WebAssembly/spec.git ../wasm-spec
+WASM_SPEC_TESTS=../wasm-spec/test/core cargo test --release --test spec -- --nocapture
+```
+
+Set `WASM_JIT=1` to run them with the JIT enabled.
+
 # Roadmap
 
 -------
 
-* [ ] Read all sections
-    * [ ] Custom = 0,
-    * [x] Type = 1,
-    * [x] Import = 2,
-    * [x] Function = 3,
-    * [x] Table = 4,
-    * [x] Memory = 5,
-    * [x] Global = 6,
-    * [x] Export = 7,
-    * [x] Start = 8,
-    * [ ] Element = 9,
-    * [ ] Code = 10,
-        * [x] test 0
-        * [ ] test 1
-        * [ ] test 2
-        * [ ] test 3
-        * [ ] test 4
-        * [ ] test 5
-        * [ ] test 6
-        * [ ] test 7
-        * [ ] test 8
-        * [ ] test 9
-        * [ ] test A
-        * [ ] test B
-        * [ ] test C
-        * [ ] test D
-        * [ ] test E
-        * [ ] test F
-    * [x] Data = 11,
-    * [ ] DataCount = 12
-* [ ] Create Enums for each type of section
-* [ ] Create Enums for each instruction
-    * [ ] Parse code section into instruction enums
-* WASI
-* [ ] [application abi](https://github.com/WebAssembly/wasi-io/blob/main/design/application-abi.md)
-    * [ ] _start
-    * [ ] _initialize
-    * [ ] export linear memory
-    * [ ] export __indirect_function_table
-* [ ] [optional imports](https://github.com/WebAssembly/wasi-io/blob/main/design/optional-imports.md)
+* [x] Read all sections (custom sections are skipped)
+* [x] All WebAssembly 2.0 instructions except SIMD
+* [x] Validation
+* [x] Linking, imports and host functions
+* [x] WASI (`wasi_snapshot_preview1` and `wasi_unstable`)
+    * [x] args, environment, stdin/stdout/stderr, clocks, random, exit
+    * [ ] files and directories
+    * [x] `_start`, `_initialize`
+* [ ] SIMD (`v128`)
+* [ ] WebAssembly 3.0 features (GC, exceptions, tail calls, memory64, ...)
+* [ ] Component model (`wasm32-wasip2`)
+* [ ] JIT
+    * [x] integer arithmetic, control flow, direct calls
+    * [x] globals, loads and stores
+    * [ ] division, floats, `memory.grow`, `br_table`, indirect and host calls
 
 # build.sh
 

@@ -1,9 +1,10 @@
-use std::io::Cursor;
-
+use crate::error::Result;
 use crate::sections::Section;
-use crate::utils::JustRead;
+use crate::utils::Reader;
 
-pub(crate) fn read_start_section(section_rest: Vec<u8>) -> Section {
-    let mut section_cursor = Cursor::new(&section_rest);
-    Section::Start { function_index: section_cursor.leb_read() as usize }
+pub(crate) fn read_start_section(section_rest: Vec<u8>) -> Result<Section> {
+    let mut r = Reader::new(&section_rest);
+    let function_index = r.u32()? as usize;
+    r.finish()?;
+    Ok(Section::Start { function_index })
 }

@@ -1,5 +1,6 @@
 use crate::read_wasm_file;
 use byteorder::{LittleEndian, ReadBytesExt};
+use std::io::Cursor;
 
 #[test]
 fn read_magic_and_version() {

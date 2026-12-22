@@ -13,7 +13,7 @@ fn test_read_single_function() {
         0x7, 0x66, 0x64, 0x5F, 0x72, 0x65, 0x61, 0x64, // fd_read
         0x0, 0x0, // function with id 0
     ];
-    let section = read_import_section(section_bytes);
+    let section = read_import_section(section_bytes).unwrap();
 
     let expected = Section::Import {
         imports: vec![Import {
@@ -38,7 +38,7 @@ fn test_read_two_functions_one_type() {
         0x8, 0x66, 0x64, 0x5F, 0x77, 0x72, 0x69, 0x74, 0x65, // fd_write
         0x0, 0x0,
     ];
-    let section = read_import_section(section_bytes);
+    let section = read_import_section(section_bytes).unwrap();
 
     let expected = Section::Import {
         imports: vec![
@@ -64,7 +64,7 @@ fn test_read_two_functions_two_types() {
         0x2, 0x6, 0x66, 0x75, 0x6E, 0x63, 0x5F, 0x31, 0x3, 0x6F, 0x6E, 0x65, 0x0, 0x0, 0x6, 0x66,
         0x75, 0x6E, 0x63, 0x5F, 0x32, 0x3, 0x74, 0x77, 0x6F, 0x0, 0x1,
     ];
-    let section = read_import_section(section_bytes);
+    let section = read_import_section(section_bytes).unwrap();
 
     let expected = Section::Import {
         imports: vec![
@@ -91,7 +91,7 @@ fn test_read_table_import_and_memory() {
         0x2, 0x6A, 0x73, 0x3, 0x74, 0x62, 0x6C, 0x1, 0x70, 0x0, 0x2, // table
         0x2, 0x6A, 0x73, 0x3, 0x6D, 0x65, 0x6D, 0x2, 0x0, 0x1, // memory
     ];
-    let section = read_import_section(section_bytes);
+    let section = read_import_section(section_bytes).unwrap();
 
     let expected = Section::Import {
         imports: vec![
@@ -120,7 +120,7 @@ fn test_read_table_import_limit() {
         0x2, 0x2, 0x6A, 0x73, 0x3, 0x74, 0x62, 0x6C, 0x1, 0x70, 0x1, 0x2, 0x2, 0x2, 0x6A, 0x73,
         0x3, 0x6D, 0x65, 0x6D, 0x2, 0x1, 0x1, 0x2, // memory
     ];
-    let section = read_import_section(section_bytes);
+    let section = read_import_section(section_bytes).unwrap();
 
     let expected = Section::Import {
         imports: vec![
@@ -149,7 +149,7 @@ fn test_import_global() {
         0x1,
         0x5, 0x68, 0x65, 0x6C, 0x6C, 0x6F,
         0x5, 0x77, 0x6F, 0x72, 0x6C, 0x64, 0x3, 0x7F, 0x0];
-    let section = read_import_section(section_bytes);
+    let section = read_import_section(section_bytes).unwrap();
 
     let expected = Section::Import {
         imports: vec![
@@ -180,7 +180,7 @@ fn test_import_two_globals_one_mutable() {
         0x6, 0x77, 0x6F, 0x72, 0x6C, 0x64, 0x31,
         0x3, 0x7F, 0x1
     ];
-    let section = read_import_section(section_bytes);
+    let section = read_import_section(section_bytes).unwrap();
 
     let expected = Section::Import {
         imports: vec![

@@ -16,7 +16,7 @@ fn test_single() {
         0x68, 0x65, 0x6C, 0x6C, 0x6F, 0x20, 0x77, 0x6F, 0x72, 0x6C, 0x64 // hello world
     ];
 
-    let section = read_data_section(section_bytes);
+    let section = read_data_section(section_bytes).unwrap();
 
     let expected = Section::Data {
         segments: vec![
@@ -56,7 +56,7 @@ fn test_two() {
         0x68, 0x69, 0x20, 0x72, 0x69, 0x63, 0x68 // hi rich
     ];
 
-    let section = read_data_section(section_bytes);
+    let section = read_data_section(section_bytes).unwrap();
 
     let expected = Section::Data {
         segments: vec![
@@ -93,7 +93,7 @@ fn test_passive() {
         0x74, 0x68, 0x69, 0x6E, 0x67, 0x73 // things
     ];
 
-    let section = read_data_section(section_bytes);
+    let section = read_data_section(section_bytes).unwrap();
 
     let expected = Section::Data {
         segments: vec![

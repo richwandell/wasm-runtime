@@ -38,3 +38,9 @@ jobs:
           path: wasm
       - name: Run tests
         run: ls -la wasm && ls -la && cargo test --verbose
+      - name: Fetch the official spec tests
+        run: git clone --depth 1 --branch wg-2.0 https://github.com/WebAssembly/spec.git "$RUNNER_TEMP/spec"
+      - name: Run spec tests
+        run: WASM_SPEC_TESTS="$RUNNER_TEMP/spec/test/core" cargo test --release --test spec -- --nocapture
+      - name: Run spec tests with the JIT
+        run: WASM_JIT=1 WASM_SPEC_TESTS="$RUNNER_TEMP/spec/test/core" cargo test --release --test spec -- --nocapture

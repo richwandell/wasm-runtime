@@ -1,10 +1,8 @@
-use std::io::{Cursor, Read};
-use Bool::{No, Yes};
-
+use crate::error::{malformed, Result};
 use crate::num_enum;
 use crate::sections::Section;
-use crate::types::{ValueType, Bool};
-use crate::utils::JustRead;
+use crate::types::ValueType;
+use crate::utils::Reader;
 
 num_enum! {ImportDescId {
     Function = 0x00,
@@ -38,59 +36,26 @@ pub(crate) struct Import {
     pub(crate) desc: ImportDesc,
 }
 
-pub(crate) fn read_import_section(section_rest: Vec<u8>) -> Section {
-    use std::str;
-    let mut section_cursor = Cursor::new(&section_rest);
-    let number_of_imports = section_cursor.leb_read();
-    let mut import_sections = vec![];
-    for _ in 0..number_of_imports {
-        let length_of_import_module_name = section_cursor.leb_read();
-        let import_module_name = section_cursor.just_read(length_of_import_module_name as usize);
-
-        let length_of_import_name_name = section_cursor.leb_read();
-        let mut import_name_name = vec![0; length_of_import_name_name as usize];
-        section_cursor
-            .read_exact(&mut import_name_name)
-            .expect("TODO: panic message");
-        let description_type = section_cursor.just_read(1)[0];
-
-        import_sections.push(Import {
-            module_name: str::from_utf8(&import_module_name).unwrap().to_string(),
-            name: str::from_utf8(&import_name_name).unwrap().to_string(),
-            desc: match ImportDescId::from(description_type) {
-                ImportDescId::Function => ImportDesc::Function {
-                    type_id: section_cursor.leb_read() as u32,
-                },
-                ImportDescId::Table => ImportDesc::Table {
-                    ref_type: ValueType::from(section_cursor.just_read(1)[0]),
-                    limits: match Bool::from(section_cursor.just_read(1)[0]) {
-                        No => vec![section_cursor.leb_read() as u32],
-                        Yes => vec![
-                            section_cursor.leb_read() as u32,
-                            section_cursor.leb_read() as u32,
-                        ],
-                    },
-                },
-                ImportDescId::Memory => ImportDesc::Memory {
-                    limits: match Bool::from(section_cursor.just_read(1)[0]) {
-                        No => vec![section_cursor.leb_read() as u32],
-                        Yes => vec![
-                            section_cursor.leb_read() as u32,
-                            section_cursor.leb_read() as u32,
-                        ]
-                    }
-                },
-                ImportDescId::Global => ImportDesc::Global {
-                    val_type: ValueType::from(section_cursor.just_read(1)[0]),
-                    mutable: match Bool::from(section_cursor.just_read(1)[0]) {
-                        No => false,
-                        Yes => true
-                    }
-                }
-            }
-        });
-    }
-    Section::Import {
-        imports: import_sections,
-    }
+pub(crate) fn read_import_section(section_rest: Vec<u8>) -> Result<Section> {
+    let mut r = Reader::new(&section_rest);
+    let imports = r.vec(|r| {
+        let module_name = r.name()?;
+        let name = r.name()?;
+        let desc = match ImportDescId::from_byte(r.byte()?) {
+            Some(ImportDescId::Function) => ImportDesc::Function { type_id: r.u32()? },
+            Some(ImportDescId::Table) => ImportDesc::Table {
+                ref_type: r.ref_type()?,
+                limits: r.limits()?,
+            },
+            Some(ImportDescId::Memory) => ImportDesc::Memory { limits: r.limits()? },
+            Some(ImportDescId::Global) => ImportDesc::Global {
+                val_type: r.value_type()?,
+                mutable: r.mutability()?,
+            },
+            None => return malformed("malformed import kind"),
+        };
+        Ok(Import { module_name, name, desc })
+    })?;
+    r.finish()?;
+    Ok(Section::Import { imports })
 }

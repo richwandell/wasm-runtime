@@ -1,8 +1,7 @@
-use std::io::{Cursor, Read};
-
+use crate::error::{malformed, Result};
 use crate::num_enum;
 use crate::sections::Section;
-use crate::utils::JustRead;
+use crate::utils::Reader;
 
 num_enum! {ExportDescId {
     Function = 0x00,
@@ -25,35 +24,21 @@ pub(crate) struct Export {
     pub(crate) desc: ExportDesc,
 }
 
-pub(crate) fn read_export_section(section_rest: Vec<u8>) -> Section {
-    use std::str;
-    let mut section_cursor = Cursor::new(&section_rest);
-
-    let mut export_sections = vec![];
-
-    let number_of_exports = section_cursor.leb_read();
-    for _ in 0..number_of_exports {
-        let length_of_export_name = section_cursor.leb_read();
-
-        let mut export_name = vec![0; length_of_export_name as usize];
-        section_cursor
-            .read_exact(&mut export_name)
-            .expect("TODO: panic message");
-
-        let description_type = section_cursor.just_read(1)[0];
-        let index = section_cursor.leb_read() as usize;
-
-        export_sections.push(Export {
-            name: str::from_utf8(&export_name).unwrap().to_string(),
-            desc: match ExportDescId::from(description_type) {
-                ExportDescId::Function => ExportDesc::Function { index },
-                ExportDescId::Table => ExportDesc::Table { index },
-                ExportDescId::Memory => ExportDesc::Memory { index },
-                ExportDescId::Global => ExportDesc::Global { index },
-            },
-        })
-    }
-    Section::Export {
-        exports: export_sections,
-    }
+pub(crate) fn read_export_section(section_rest: Vec<u8>) -> Result<Section> {
+    let mut r = Reader::new(&section_rest);
+    let exports = r.vec(|r| {
+        let name = r.name()?;
+        let kind = ExportDescId::from_byte(r.byte()?);
+        let index = r.u32()? as usize;
+        let desc = match kind {
+            Some(ExportDescId::Function) => ExportDesc::Function { index },
+            Some(ExportDescId::Table) => ExportDesc::Table { index },
+            Some(ExportDescId::Memory) => ExportDesc::Memory { index },
+            Some(ExportDescId::Global) => ExportDesc::Global { index },
+            None => return malformed("malformed export kind"),
+        };
+        Ok(Export { name, desc })
+    })?;
+    r.finish()?;
+    Ok(Section::Export { exports })
 }
