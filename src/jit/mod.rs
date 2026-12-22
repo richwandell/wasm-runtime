@@ -2,20 +2,27 @@
 //! that work directly on the frame slots in memory; there is no register
 //! allocation or optimisation.
 //!
-//! Integer arithmetic, control flow, direct calls, globals, loads and stores are
-//! handled so far. A function is compiled if all of its ops are supported and every function it
-//! calls is compiled too; everything else stays in the interpreter.
+//! Integer arithmetic, control flow, calls, globals, loads and stores are
+//! handled so far. A function is compiled if all of its ops are supported;
+//! everything else stays in the interpreter.
+//!
+//! Compiled functions call each other directly. For any other call (to an
+//! interpreted, imported or host function, or through a table) compiled code
+//! *suspends*: it saves its stack pointer and returns to the run loop, which
+//! makes the call and then resumes it. No Rust code ever runs on the native
+//! stack, and calls between the two engines do not recurse.
 //!
 //! Register use in generated code: `rbx` points at the current frame, `r14`
-//! counts the calls still allowed, `r15` is the end of the value stack, `r12` and
+//! counts the calls still allowed, `r15` points to the `Env`, `r12` and
 //! `r13` are the address and length of linear memory, `rbp` points to a table of
 //! global addresses, and `eax` returns a status (0, or a trap).
 //!
 //! Memory cannot move while native code runs: `memory.grow` is not compiled, and
-//! compiled functions only call compiled functions.
+//! memory is looked up again on every resume.
 
 mod asm;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use memmap2::{Mmap, MmapMut};
@@ -27,52 +34,110 @@ use asm::{Asm, Cond, Reg};
 const UNREACHABLE: u32 = 1;
 const EXHAUSTED: u32 = 2;
 const OUT_OF_BOUNDS: u32 = 3;
+/// Not a trap: compiled code has suspended to have a call made.
+const CALL_OUT: u32 = 4;
 
-/// Value stack for native code, in slots.
-const VALUE_SLOTS: usize = 4 << 20;
-/// Native stack. A call takes 16 bytes and the depth limit is 50 000.
-const NATIVE_STACK: usize = 2 << 20;
+const DIRECT: u32 = 0;
+const INDIRECT: u32 = 1;
+
+/// Native stack. Each level of calls takes at most 64 bytes and the depth limit
+/// is 50 000.
+const NATIVE_STACK: usize = 4 << 20;
 /// Keeps frames and displacements small; larger functions are interpreted.
 const MAX_FRAME: usize = 1 << 16;
 const MAX_LOCALS: usize = 256;
 
-/// What the running instance's memory and globals look like to native code.
+/// What native code and the run loop tell each other. The offsets below are
+/// used by the generated code.
 #[repr(C)]
 struct Env {
     memory: *mut u8,
     memory_len: u64,
     globals: *const *mut u64,
+    values_end: *const u64,
+    calls_left: u64,
+    /// The Rust stack, while native code runs.
+    host_sp: usize,
+    /// The native stack, while native code is suspended.
+    resume_sp: usize,
+    // The call being asked for.
+    args: *mut u64,
+    kind: u32,
+    /// Function index if `DIRECT`, type index if `INDIRECT`.
+    index: u32,
+    table: u32,
+    element: u32,
 }
 
-/// `(frame, value_stack_end, calls_left, function, native_stack_top, env) -> status`
-type Entry =
-    unsafe extern "sysv64" fn(*mut u64, *const u64, u64, *const u8, *mut u8, *const Env) -> u32;
+const ENV_VALUES_END: u8 = 24;
+const ENV_ARGS: u8 = 56;
+const ENV_KIND: u8 = 64;
+const ENV_INDEX: u8 = 68;
+const ENV_TABLE: u8 = 72;
+const ENV_ELEMENT: u8 = 76;
 
-/// Sets up the registers, switches to the private stack and calls the function.
-const ENTRY: &[u8] = &[
+/// `(frame, env, function, native_stack_top) -> status`
+type Enter = unsafe extern "sysv64" fn(*mut u64, *mut Env, *const u8, usize) -> u32;
+/// `(env) -> status`
+type Resume = unsafe extern "sysv64" fn(*mut Env) -> u32;
+
+/// Sets up the registers, switches to the native stack and calls the function.
+const ENTER: &[u8] = &[
+    0x53, // push rbx
     0x55, // push rbp
     0x41, 0x54, // push r12
     0x41, 0x55, // push r13
     0x41, 0x56, // push r14
     0x41, 0x57, // push r15
-    0x4D, 0x8B, 0x21, // mov r12, [r9]
-    0x4D, 0x8B, 0x69, 0x08, // mov r13, [r9 + 8]
-    0x49, 0x8B, 0x69, 0x10, // mov rbp, [r9 + 16]
     0x49, 0x89, 0xF7, // mov r15, rsi
-    0x49, 0x89, 0xD6, // mov r14, rdx
-    0x48, 0x89, 0xE0, // mov rax, rsp
-    0x4C, 0x89, 0xC4, // mov rsp, r8
-    0x50, // push rax
-    0x48, 0x83, 0xEC, 0x08, // sub rsp, 8
-    0xFF, 0xD1, // call rcx
-    0x48, 0x83, 0xC4, 0x08, // add rsp, 8
-    0x5C, // pop rsp
+    0x49, 0x89, 0x67, 0x28, // mov [r15 + host_sp], rsp
+    0x48, 0x89, 0xCC, // mov rsp, rcx
+    0x4D, 0x8B, 0x27, // mov r12, [r15]
+    0x4D, 0x8B, 0x6F, 0x08, // mov r13, [r15 + 8]
+    0x49, 0x8B, 0x6F, 0x10, // mov rbp, [r15 + 16]
+    0x4D, 0x8B, 0x77, 0x20, // mov r14, [r15 + calls_left]
+    0xFF, 0xD2, // call rdx
+];
+
+/// Follows `ENTER`: goes back to the Rust stack and returns `eax`.
+const LEAVE: &[u8] = &[
+    0x49, 0x8B, 0x67, 0x28, // mov rsp, [r15 + host_sp]
     0x41, 0x5F, // pop r15
     0x41, 0x5E, // pop r14
     0x41, 0x5D, // pop r13
     0x41, 0x5C, // pop r12
     0x5D, // pop rbp
+    0x5B, // pop rbx
     0xC3, // ret
+];
+
+/// Returns from the `call` that reached `SUSPEND`, with `eax` zero.
+const RESUME: &[u8] = &[
+    0x53, // push rbx
+    0x55, // push rbp
+    0x41, 0x54, // push r12
+    0x41, 0x55, // push r13
+    0x41, 0x56, // push r14
+    0x41, 0x57, // push r15
+    0x49, 0x89, 0xFF, // mov r15, rdi
+    0x49, 0x89, 0x67, 0x28, // mov [r15 + host_sp], rsp
+    0x49, 0x8B, 0x67, 0x30, // mov rsp, [r15 + resume_sp]
+    0x4D, 0x8B, 0x27, // mov r12, [r15]
+    0x4D, 0x8B, 0x6F, 0x08, // mov r13, [r15 + 8]
+    0x49, 0x8B, 0x6F, 0x10, // mov rbp, [r15 + 16]
+    0x41, 0x5E, // pop r14
+    0x5B, // pop rbx
+    0x31, 0xC0, // xor eax, eax
+    0xC3, // ret
+];
+
+/// Saves what is live, then leaves with `CALL_OUT`. Followed by a jump to `LEAVE`.
+const SUSPEND: &[u8] = &[
+    0x53, // push rbx
+    0x41, 0x56, // push r14
+    0x49, 0x89, 0x67, 0x30, // mov [r15 + resume_sp], rsp
+    0x4D, 0x89, 0x77, 0x20, // mov [r15 + calls_left], r14
+    0xB8, CALL_OUT as u8, 0, 0, 0, // mov eax, CALL_OUT
 ];
 
 /// The machine code for one module.
@@ -87,62 +152,145 @@ pub(crate) struct NativeFunc {
     offset: usize,
 }
 
-/// The stacks native code runs on.
+/// The stack native code runs on, and what it shares with the run loop.
 pub(crate) struct Context {
-    values: Vec<u64>,
     native: MmapMut,
     /// Addresses of the current instance's globals, rebuilt on every entry.
     globals: Vec<*mut u64>,
+    env: Env,
+}
+
+/// A call compiled code wants made.
+pub(crate) enum Target {
+    /// A function index in the caller's module.
+    Direct(u32),
+    Indirect { type_index: u32, table: u32, element: u32 },
+}
+
+/// Compiled code waiting for a call to be made.
+pub(crate) struct Suspended {
+    code: Rc<Code>,
+    /// Also the top of the native stack for anything entered meanwhile.
+    pub(crate) stack_pointer: usize,
+    calls_left: u64,
+}
+
+pub(crate) enum Exit {
+    Returned,
+    /// Make the call, with its arguments at `args` (an index into the value
+    /// stack) and leaving its results there, then `resume`.
+    Call { target: Target, args: usize, calls_left: u64, suspended: Suspended },
 }
 
 impl Context {
     pub(crate) fn new() -> Result<Context, Trap> {
         let native = MmapMut::map_anon(NATIVE_STACK)
             .map_err(|e| Trap::Host(format!("cannot allocate the native stack: {}", e)))?;
-        Ok(Context { values: vec![0; VALUE_SLOTS], native, globals: vec![] })
+        let env = Env {
+            memory: std::ptr::null_mut(),
+            memory_len: 0,
+            globals: std::ptr::null(),
+            values_end: std::ptr::null(),
+            calls_left: 0,
+            host_sp: 0,
+            resume_sp: 0,
+            args: std::ptr::null_mut(),
+            kind: 0,
+            index: 0,
+            table: 0,
+            element: 0,
+        };
+        Ok(Context { native, globals: vec![], env })
     }
 
-    /// Runs `func` with `args` and returns its first `results` slots. `memory`
-    /// and `globals` are those of the function's instance.
-    pub(crate) fn call(
+    fn set_instance(
         &mut self,
-        func: &NativeFunc,
-        args: &[u64],
-        results: usize,
-        calls_left: u64,
+        values: &mut [u64],
         memory: &mut [u8],
-        globals: impl Iterator<Item = *mut u64>,
-    ) -> Result<&[u64], Trap> {
-        self.values[..args.len()].copy_from_slice(args);
-        let stack = self.native.as_mut_ptr();
-        let frame = self.values.as_mut_ptr();
+        globals: &mut dyn Iterator<Item = *mut u64>,
+    ) {
         self.globals.clear();
         self.globals.extend(globals);
-        let env = Env {
-            memory: memory.as_mut_ptr(),
-            memory_len: memory.len() as u64,
-            globals: self.globals.as_ptr(),
-        };
+        self.env.memory = memory.as_mut_ptr();
+        self.env.memory_len = memory.len() as u64;
+        self.env.globals = self.globals.as_ptr();
+        self.env.values_end = values.as_mut_ptr_range().end;
+    }
+
+    /// Calls `func`, whose frame starts at `values[base]`. `memory` and
+    /// `globals` are those of its instance. `below` is the stack pointer of the
+    /// innermost suspended code, if any.
+    pub(crate) fn enter(
+        &mut self,
+        func: &NativeFunc,
+        values: &mut [u64],
+        base: usize,
+        calls_left: u64,
+        below: Option<usize>,
+        memory: &mut [u8],
+        globals: &mut dyn Iterator<Item = *mut u64>,
+    ) -> Result<Exit, Trap> {
+        self.set_instance(values, memory, globals);
+        self.env.calls_left = calls_left;
+        let top = below.unwrap_or(self.native.as_mut_ptr() as usize + NATIVE_STACK);
+        let frame = values[base..].as_mut_ptr();
         // SAFETY: the code was generated from validated ops. It only touches
         // frame slots, after checking the whole frame fits below `values_end`;
         // memory, after checking each access against its length; and the
         // globals the instance has. Native stack use is bounded by `calls_left`.
         let status = unsafe {
-            let base = func.code.memory.as_ptr();
-            let entry: Entry = std::mem::transmute(base);
-            entry(
-                frame,
-                frame.add(VALUE_SLOTS),
-                calls_left,
-                base.add(func.offset),
-                stack.add(NATIVE_STACK),
-                &env,
-            )
+            let start = func.code.memory.as_ptr();
+            let enter: Enter = std::mem::transmute(start);
+            enter(frame, &mut self.env, start.add(func.offset), top)
         };
+        self.exit(status, &func.code, values)
+    }
+
+    /// Continues suspended code after its call. Code entered since it
+    /// suspended must have returned.
+    pub(crate) fn resume(
+        &mut self,
+        suspended: Suspended,
+        values: &mut [u64],
+        memory: &mut [u8],
+        globals: &mut dyn Iterator<Item = *mut u64>,
+    ) -> Result<Exit, Trap> {
+        self.set_instance(values, memory, globals);
+        self.env.resume_sp = suspended.stack_pointer;
+        self.env.calls_left = suspended.calls_left;
+        // SAFETY: `stack_pointer` is where this code suspended, and nothing has
+        // written above it since. The rest is as for `enter`.
+        let status = unsafe {
+            let start = suspended.code.memory.as_ptr().add(ENTER.len() + LEAVE.len());
+            let resume: Resume = std::mem::transmute(start);
+            resume(&mut self.env)
+        };
+        self.exit(status, &suspended.code, values)
+    }
+
+    fn exit(&mut self, status: u32, code: &Rc<Code>, values: &[u64]) -> Result<Exit, Trap> {
         match status {
-            0 => Ok(&self.values[..results]),
+            0 => Ok(Exit::Returned),
             UNREACHABLE => Err(Trap::Unreachable),
             OUT_OF_BOUNDS => Err(Trap::MemoryOutOfBounds),
+            CALL_OUT => {
+                let env = &self.env;
+                let target = if env.kind == DIRECT {
+                    Target::Direct(env.index)
+                } else {
+                    Target::Indirect { type_index: env.index, table: env.table, element: env.element }
+                };
+                Ok(Exit::Call {
+                    target,
+                    args: (env.args as usize - values.as_ptr() as usize) / 8,
+                    calls_left: env.calls_left,
+                    suspended: Suspended {
+                        code: code.clone(),
+                        stack_pointer: env.resume_sp,
+                        calls_left: env.calls_left,
+                    },
+                })
+            }
             _ => Err(Trap::CallStackExhausted),
         }
     }
@@ -156,31 +304,19 @@ pub(crate) fn compile(funcs: &[Rc<CompiledFunc>], imported: usize) -> Vec<Option
         return none();
     }
 
-    let mut bodies: Vec<Option<Body>> = funcs.iter().map(|f| translate(f)).collect();
-    // Drop functions that call something not compiled, until nothing changes.
-    loop {
-        let drop: Vec<usize> = (0..bodies.len())
-            .filter(|&i| {
-                bodies[i].as_ref().map_or(false, |b| {
-                    b.calls.iter().any(|&(_, callee)| {
-                        (callee as usize)
-                            .checked_sub(imported)
-                            .map_or(true, |c| bodies[c].is_none())
-                    })
-                })
-            })
-            .collect();
-        if drop.is_empty() {
-            break;
-        }
-        for i in drop {
-            bodies[i] = None;
-        }
-    }
+    let bodies: Vec<Option<Body>> = funcs.iter().map(|f| translate(f)).collect();
 
-    // Lay the functions out after the entry stub, then resolve the calls.
+    // The stubs `Context` uses, then the functions.
     let mut asm = Asm::default();
-    asm.bytes(ENTRY);
+    asm.bytes(ENTER);
+    let leave = asm.here();
+    asm.bytes(LEAVE);
+    asm.bytes(RESUME);
+    let suspend = asm.here();
+    asm.bytes(SUSPEND);
+    let hole = asm.jump();
+    asm.patch(hole, leave);
+
     let offsets: Vec<Option<usize>> = bodies
         .iter()
         .map(|body| {
@@ -191,13 +327,32 @@ pub(crate) fn compile(funcs: &[Rc<CompiledFunc>], imported: usize) -> Vec<Option
             })
         })
         .collect();
+
+    // Resolve the calls. A callee with no machine code here gets a stub that
+    // asks the run loop to call it.
+    let mut stubs = HashMap::new();
     for (body, offset) in bodies.iter().zip(&offsets) {
-        if let (Some(body), Some(offset)) = (body, offset) {
-            for &(hole, callee) in &body.calls {
-                if let Some(target) = offsets[callee as usize - imported] {
-                    asm.patch(offset + hole, target);
-                }
-            }
+        let (body, offset) = match (body, offset) {
+            (Some(body), Some(offset)) => (body, *offset),
+            _ => continue,
+        };
+        for &(hole, callee) in &body.calls {
+            let compiled = (callee as usize).checked_sub(imported).and_then(|c| offsets[c]);
+            let target = compiled.unwrap_or_else(|| {
+                *stubs.entry(callee).or_insert_with(|| {
+                    let at = asm.here();
+                    asm.env_store_rdi(ENV_ARGS);
+                    asm.env_constant(ENV_KIND, DIRECT);
+                    asm.env_constant(ENV_INDEX, callee);
+                    let hole = asm.jump();
+                    asm.patch(hole, suspend);
+                    at
+                })
+            });
+            asm.patch(offset + hole, target);
+        }
+        for &hole in &body.suspends {
+            asm.patch(offset + hole, suspend);
         }
     }
 
@@ -221,11 +376,14 @@ struct Body {
     code: Vec<u8>,
     /// (position of the displacement, function index)
     calls: Vec<(usize, u32)>,
+    /// Calls to `SUSPEND`.
+    suspends: Vec<usize>,
 }
 
 struct Translator {
     asm: Asm,
     calls: Vec<(usize, u32)>,
+    suspends: Vec<usize>,
     /// Jumps to another op, by op index.
     jumps: Vec<(usize, u32)>,
     returns: Vec<usize>,
@@ -243,6 +401,7 @@ fn translate(f: &CompiledFunc) -> Option<Body> {
     let mut t = Translator {
         asm: Asm::default(),
         calls: vec![],
+        suspends: vec![],
         jumps: vec![],
         returns: vec![],
         exhausted: vec![],
@@ -255,9 +414,9 @@ fn translate(f: &CompiledFunc) -> Option<Body> {
     // sub r14, 1; js exhausted
     t.asm.bytes(&[0x49, 0x83, 0xEE, 0x01]);
     t.exhausted.push(t.asm.jump_if(Cond::Sign));
-    // lea rax, [rbx + frame]; cmp rax, r15; ja exhausted
+    // lea rax, [rbx + frame]; cmp rax, [r15 + values_end]; ja exhausted
     t.asm.slot_op(true, &[0x8D], Reg::Rax, f.frame_size as u32);
-    t.asm.bytes(&[0x4C, 0x39, 0xF8]);
+    t.asm.bytes(&[0x49, 0x3B, 0x47, ENV_VALUES_END]);
     t.exhausted.push(t.asm.jump_if(Cond::Above));
     if f.locals > 0 {
         t.asm.bytes(&[0x31, 0xC0]); // xor eax, eax
@@ -301,7 +460,7 @@ fn translate(f: &CompiledFunc) -> Option<Body> {
     for (hole, op) in t.jumps {
         t.asm.patch(hole, *starts.get(op as usize)?);
     }
-    Some(Body { code: t.asm.code, calls: t.calls })
+    Some(Body { code: t.asm.code, calls: t.calls, suspends: t.suspends })
 }
 
 impl Translator {
@@ -356,6 +515,43 @@ impl Translator {
             self.asm.copy(b.dst + i, b.src + i);
         }
         self.jump_to(b.target);
+    }
+
+    /// `lea rdi, [rbx + base * 8]`: where a callee's frame starts.
+    fn argument_address(&mut self, base: u32) {
+        self.asm.bytes(&[0x48, 0x8D, 0xBB]);
+        self.asm.bytes(&(base as i32 * 8).to_le_bytes());
+    }
+
+    /// After a call: passes any trap on up.
+    fn check_status(&mut self) {
+        self.asm.bytes(&[0x85, 0xC0]); // test eax, eax
+        let trapped = self.asm.jump_if(Cond::NotEqual);
+        self.exits.push(trapped);
+    }
+
+    /// A jump table of 32 bit offsets from its own start, then the branches.
+    fn branch_table(&mut self, index: u32, table: &[Branch]) {
+        let last = (table.len() - 1) as u32;
+        self.asm.load(false, Reg::Rax, index);
+        self.asm.bytes(&[0xB9]); // mov ecx, last
+        self.asm.bytes(&last.to_le_bytes());
+        self.asm.bytes(&[0x39, 0xC8]); // cmp eax, ecx
+        self.asm.bytes(&[0x0F, 0x47, 0xC1]); // cmova eax, ecx
+        self.asm.bytes(&[0x48, 0x8D, 0x0D]); // lea rcx, [rip + entries]
+        let entries_hole = self.asm.here();
+        self.asm.bytes(&[0; 4]);
+        self.asm.bytes(&[0x48, 0x63, 0x04, 0x81]); // movsxd rax, [rcx + rax * 4]
+        self.asm.bytes(&[0x48, 0x01, 0xC8]); // add rax, rcx
+        self.asm.bytes(&[0xFF, 0xE0]); // jmp rax
+        let entries = self.asm.here();
+        self.asm.patch(entries_hole, entries);
+        self.asm.bytes(&vec![0; table.len() * 4]);
+        for (i, b) in table.iter().enumerate() {
+            let offset = (self.asm.here() - entries) as u32;
+            self.asm.code[entries + i * 4..][..4].copy_from_slice(&offset.to_le_bytes());
+            self.branch(b);
+        }
     }
 
     /// Leaves the checked address of a `width` byte access in `rax`.
@@ -439,14 +635,24 @@ impl Translator {
                 let hole = self.asm.jump();
                 self.returns.push(hole);
             }
+            Op::BrTable { index, ref table } => self.branch_table(index, table),
             Op::Call { func, base } => {
-                self.asm.bytes(&[0x48, 0x8D, 0xBB]); // lea rdi, [rbx + base]
-                self.asm.bytes(&(base as i32 * 8).to_le_bytes());
+                self.argument_address(base);
                 let hole = self.asm.call();
                 self.calls.push((hole, func));
-                self.asm.bytes(&[0x85, 0xC0]); // test eax, eax
-                let trapped = self.asm.jump_if(NotEqual);
-                self.exits.push(trapped);
+                self.check_status();
+            }
+            Op::CallIndirect { type_index, table, index, base } => {
+                self.argument_address(base);
+                self.asm.env_store_rdi(ENV_ARGS);
+                self.asm.env_constant(ENV_KIND, INDIRECT);
+                self.asm.env_constant(ENV_INDEX, type_index);
+                self.asm.env_constant(ENV_TABLE, table);
+                self.asm.load(false, Reg::Rax, index);
+                self.asm.env_store_eax(ENV_ELEMENT);
+                let hole = self.asm.call();
+                self.suspends.push(hole);
+                self.check_status();
             }
             Op::Select { dst, a, b, cond } => {
                 self.asm.load(true, Reg::Rax, a);

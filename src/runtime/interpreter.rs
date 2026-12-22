@@ -1,6 +1,7 @@
 //! Runs the `Op`s produced by validation. Each call has a window of the value
 //! stack as its registers. Calls use an explicit
 //! frame stack, so deeply recursive programs cannot overflow the host stack.
+//! Compiled functions that have suspended to make a call sit on that stack too.
 
 use std::rc::Rc;
 
@@ -11,7 +12,7 @@ use crate::numeric::{exec, for_each_op};
 use crate::compile::{Branch, CompiledFunc, Op};
 
 const MAX_CALL_DEPTH: usize = 50_000;
-const MAX_STACK_SLOTS: usize = 4 << 20;
+const STACK_SLOTS: usize = 4 << 20;
 
 struct Frame {
     code: Rc<CompiledFunc>,
@@ -19,6 +20,35 @@ struct Frame {
     pc: usize,
     /// Stack index of the first parameter.
     base: usize,
+    /// How many calls are below this one.
+    depth: usize,
+    /// Stack pointer of the innermost suspended native code below this frame.
+    native_top: Option<usize>,
+}
+
+/// Compiled code that has suspended.
+struct Native {
+    instance: usize,
+    state: State,
+}
+
+enum State {
+    /// It wants a call made.
+    Calling(Call),
+    /// The call has been made.
+    Waiting(jit::Suspended),
+}
+
+struct Call {
+    target: jit::Target,
+    args: usize,
+    depth: usize,
+    suspended: jit::Suspended,
+}
+
+enum Activation {
+    Interpreted(Frame),
+    Native(Native),
 }
 
 /// Expands to the interpreter's `match`: the arms written out in `run`, plus
@@ -49,10 +79,10 @@ fn range(at: u32, len: u32, size: usize, trap: Trap) -> Result<std::ops::Range<u
     }
 }
 
-fn branch(regs: &mut [u64], frame: &mut Frame, b: Branch) {
+fn branch(regs: &mut [u64], pc: &mut usize, b: Branch) {
     let from = b.src as usize;
     regs.copy_within(from..from + b.keep as usize, b.dst as usize);
-    frame.pc = b.target as usize;
+    *pc = b.target as usize;
 }
 
 /// The three operands of a bulk instruction.
@@ -62,59 +92,46 @@ fn operands(regs: &[u64], at: u32) -> (u32, u64, u32) {
 }
 
 impl Store {
-    /// Enters `func`, whose arguments start at stack index `base`. Wasm
-    /// functions push a frame; host functions run to completion, leaving their
-    /// results at `base`.
+    /// Enters `func`, whose arguments start at stack index `base`. Returns what
+    /// has to run next: a new frame, or compiled code wanting a call. `None`
+    /// means the function has finished, leaving its results at `base`.
     fn call(
         &mut self,
         func: usize,
         base: usize,
         caller: Option<usize>,
         depth: usize,
-        stack: &mut Vec<u64>,
-    ) -> Result<Option<Frame>, Trap> {
+        native_top: Option<usize>,
+        stack: &mut [u64],
+    ) -> Result<Option<Activation>, Trap> {
         let f = &self.funcs[func];
         match &f.kind {
-            FuncKind::Wasm { instance, code, native: Some(native) } => {
+            FuncKind::Wasm { instance, native: Some(native), .. } => {
                 if depth >= MAX_CALL_DEPTH {
                     return Err(Trap::CallStackExhausted);
                 }
-                let context = match &mut self.jit {
-                    Some(c) => c,
-                    none => none.insert(jit::Context::new()?),
-                };
-                let args = &stack[base..base + code.params];
+                let instance = *instance;
+                let native = native.clone();
                 let calls_left = (MAX_CALL_DEPTH - depth) as u64;
-                let data = &self.instances[*instance];
-                let memory: &mut [u8] = match data.memories.first() {
-                    Some(&a) => &mut self.memories[a].data,
-                    None => &mut [],
-                };
-                let all = self.globals.as_mut_ptr();
-                // SAFETY: instance addresses are indexes into `self.globals`,
-                // which does not change while the native code runs.
-                let globals = data.globals.iter().map(|&a| unsafe {
-                    std::ptr::addr_of_mut!((*all.add(a)).value)
-                });
-                let results =
-                    context.call(native, args, code.results, calls_left, memory, globals)?;
-                if stack.len() < base + results.len() {
-                    stack.resize(base + results.len(), 0);
-                }
-                stack[base..base + results.len()].copy_from_slice(results);
-                Ok(None)
+                self.native(instance, |context, memory, globals| {
+                    context.enter(&native, stack, base, calls_left, native_top, memory, globals)
+                })
             }
             FuncKind::Wasm { instance, code, native: None } => {
                 let end = base + code.frame_size;
-                if depth >= MAX_CALL_DEPTH || end > MAX_STACK_SLOTS {
+                if depth >= MAX_CALL_DEPTH || end > stack.len() {
                     return Err(Trap::CallStackExhausted);
-                }
-                if stack.len() < end {
-                    stack.resize(end, 0);
                 }
                 let locals = base + code.params;
                 stack[locals..locals + code.locals].fill(0);
-                Ok(Some(Frame { code: code.clone(), instance: *instance, pc: 0, base }))
+                Ok(Some(Activation::Interpreted(Frame {
+                    code: code.clone(),
+                    instance: *instance,
+                    pc: 0,
+                    base,
+                    depth,
+                    native_top,
+                })))
             }
             FuncKind::Host(host) => {
                 let ty = f.ty.clone();
@@ -133,9 +150,6 @@ impl Store {
                 {
                     return Err(Trap::Host("host function returned the wrong types".into()));
                 }
-                if stack.len() < base + results.len() {
-                    stack.resize(base + results.len(), 0);
-                }
                 for (slot, value) in stack[base..].iter_mut().zip(results) {
                     *slot = value.to_slot();
                 }
@@ -144,19 +158,130 @@ impl Store {
         }
     }
 
-    /// Runs `func` to completion. `stack` holds the arguments on entry and the
-    /// results on return.
-    pub(super) fn run(&mut self, func: usize, mut stack: Vec<u64>) -> Result<Vec<u64>, Trap> {
-        let results = self.funcs[func].ty.results.len();
-        let mut callers: Vec<Frame> = vec![];
-        let mut frame = match self.call(func, 0, None, 0, &mut stack)? {
-            Some(f) => f,
-            None => {
-                stack.truncate(results);
-                return Ok(stack);
+    /// Enters or resumes compiled code of `instance`.
+    fn native(
+        &mut self,
+        instance: usize,
+        run: impl FnOnce(
+            &mut jit::Context,
+            &mut [u8],
+            &mut dyn Iterator<Item = *mut u64>,
+        ) -> Result<jit::Exit, Trap>,
+    ) -> Result<Option<Activation>, Trap> {
+        let context = match &mut self.jit {
+            Some(c) => c,
+            none => none.insert(jit::Context::new()?),
+        };
+        let data = &self.instances[instance];
+        let memory: &mut [u8] = match data.memories.first() {
+            Some(&a) => &mut self.memories[a].data,
+            None => &mut [],
+        };
+        let all = self.globals.as_mut_ptr();
+        // SAFETY: instance addresses are indexes into `self.globals`, which
+        // does not change while the native code runs.
+        let mut globals = data
+            .globals
+            .iter()
+            .map(|&a| unsafe { std::ptr::addr_of_mut!((*all.add(a)).value) });
+        Ok(match run(context, memory, &mut globals)? {
+            jit::Exit::Returned => None,
+            jit::Exit::Call { target, args, calls_left, suspended } => {
+                let depth = MAX_CALL_DEPTH - calls_left as usize;
+                let state = State::Calling(Call { target, args, depth, suspended });
+                Some(Activation::Native(Native { instance, state }))
             }
+        })
+    }
+
+    /// The function a `call_indirect` in `instance` refers to.
+    fn indirect(&self, instance: usize, type_index: u32, table: u32, element: u32) -> Result<usize, Trap> {
+        let data = &self.instances[instance];
+        let slot = *self.tables[data.tables[table as usize]]
+            .elements
+            .get(element as usize)
+            .ok_or(Trap::UndefinedElement)?;
+        let target = slot.checked_sub(1).ok_or(Trap::UninitializedElement)? as usize;
+        if self.funcs[target].ty != data.types[type_index as usize] {
+            return Err(Trap::IndirectCallTypeMismatch);
+        }
+        Ok(target)
+    }
+
+    /// Runs `func` to completion and returns its results.
+    pub(super) fn run(&mut self, func: usize, args: &[u64]) -> Result<Vec<u64>, Trap> {
+        // One value stack for both engines, which must not move while in use.
+        // The pages are only committed as they are touched.
+        let mut stack = std::mem::take(&mut self.stack);
+        if stack.is_empty() {
+            stack = vec![0; STACK_SLOTS];
+        }
+        stack[..args.len()].copy_from_slice(args);
+        let results = self.funcs[func].ty.results.len();
+        let outcome = self.execute(func, &mut stack).map(|()| stack[..results].to_vec());
+        self.stack = stack;
+        outcome
+    }
+
+    fn execute(&mut self, func: usize, stack: &mut [u64]) -> Result<(), Trap> {
+        let mut callers: Vec<Activation> = vec![];
+        let mut current = match self.call(func, 0, None, 0, None, stack)? {
+            Some(a) => a,
+            None => return Ok(()),
         };
 
+        loop {
+            match current {
+                Activation::Interpreted(frame) => {
+                    current = match self.interpret(frame, &mut callers, stack)? {
+                        Some(next) => next,
+                        None => return Ok(()),
+                    };
+                }
+                Activation::Native(Native { instance, state: State::Calling(call) }) => {
+                    let Call { target, args, depth, suspended } = call;
+                    let func = match target {
+                        jit::Target::Direct(f) => self.instances[instance].funcs[f as usize],
+                        jit::Target::Indirect { type_index, table, element } => {
+                            self.indirect(instance, type_index, table, element)?
+                        }
+                    };
+                    let top = Some(suspended.stack_pointer);
+                    let waiting =
+                        Activation::Native(Native { instance, state: State::Waiting(suspended) });
+                    current = match self.call(func, args, Some(instance), depth, top, stack)? {
+                        Some(next) => {
+                            callers.push(waiting);
+                            next
+                        }
+                        None => waiting,
+                    };
+                }
+                Activation::Native(Native { instance, state: State::Waiting(suspended) }) => {
+                    let resumed = self.native(instance, |context, memory, globals| {
+                        context.resume(suspended, stack, memory, globals)
+                    })?;
+                    current = match resumed.or_else(|| callers.pop()) {
+                        Some(next) => next,
+                        None => return Ok(()),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Runs interpreted code, from `frame` down, until compiled code has to
+    /// take over: `Some` with what runs next, `None` if everything has returned.
+    ///
+    /// Kept out of line so that how well this loop compiles does not depend on
+    /// the code around it.
+    #[inline(never)]
+    fn interpret(
+        &mut self,
+        mut frame: Frame,
+        callers: &mut Vec<Activation>,
+        stack: &mut [u64],
+    ) -> Result<Option<Activation>, Trap> {
         // Stands in for modules without a memory; validation keeps them from
         // ever touching it.
         let mut no_memory = MemoryInst { data: vec![], max: Some(0) };
@@ -172,34 +297,35 @@ impl Store {
                 None => &mut no_memory,
             };
             let regs = &mut stack[frame.base..frame.base + code.frame_size];
+            let mut pc = frame.pc;
             // Runs until control moves to another function.
             let callee = loop {
-                let op = &code.ops[frame.pc];
-                frame.pc += 1;
+                let op = &code.ops[pc];
+                pc += 1;
                 for_each_op! { dispatch (op, regs, &mut memory.data) {
                     Op::Unreachable => return Err(Trap::Unreachable),
                     Op::Copy { dst, src } => regs[*dst as usize] = regs[*src as usize],
                     Op::Const { dst, value } => regs[*dst as usize] = *value,
-                    Op::Jump(t) => frame.pc = *t as usize,
+                    Op::Jump(t) => pc = *t as usize,
                     Op::JumpIfZero { cond, target } => {
                         if regs[*cond as usize] as u32 == 0 {
-                            frame.pc = *target as usize;
+                            pc = *target as usize;
                         }
                     },
                     Op::JumpIfNonZero { cond, target } => {
                         if regs[*cond as usize] as u32 != 0 {
-                            frame.pc = *target as usize;
+                            pc = *target as usize;
                         }
                     },
-                    Op::Br(b) => branch(regs, &mut frame, *b),
+                    Op::Br(b) => branch(regs, &mut pc, *b),
                     Op::BrIf { cond, branch: b } => {
                         if regs[*cond as usize] as u32 != 0 {
-                            branch(regs, &mut frame, *b);
+                            branch(regs, &mut pc, *b);
                         }
                     },
                     Op::BrTable { index, table } => {
                         let i = (regs[*index as usize] as u32 as usize).min(table.len() - 1);
-                        branch(regs, &mut frame, table[i]);
+                        branch(regs, &mut pc, table[i]);
                     },
                     Op::Return { src } => {
                         let from = *src as usize;
@@ -210,17 +336,8 @@ impl Store {
                         break Some((self.instances[instance].funcs[*func as usize], *base));
                     },
                     Op::CallIndirect { type_index, table, index, base } => {
-                        let data = &self.instances[instance];
-                        let i = regs[*index as usize] as u32 as usize;
-                        let slot = *self.tables[data.tables[*table as usize]]
-                            .elements
-                            .get(i)
-                            .ok_or(Trap::UndefinedElement)?;
-                        let target = slot.checked_sub(1).ok_or(Trap::UninitializedElement)? as usize;
-                        if self.funcs[target].ty != data.types[*type_index as usize] {
-                            return Err(Trap::IndirectCallTypeMismatch);
-                        }
-                        break Some((target, *base));
+                        let element = regs[*index as usize] as u32;
+                        break Some((self.indirect(instance, *type_index, *table, element)?, *base));
                     },
                     Op::Select { dst, a, b, cond } => {
                         let from = if regs[*cond as usize] as u32 != 0 { *a } else { *b };
@@ -328,18 +445,25 @@ impl Store {
 
             match callee {
                 Some((func, at)) => {
+                    frame.pc = pc;
                     let base = frame.base + at as usize;
-                    let depth = callers.len() + 1;
-                    if let Some(next) = self.call(func, base, Some(instance), depth, &mut stack)? {
-                        callers.push(std::mem::replace(&mut frame, next));
+                    let (depth, top) = (frame.depth + 1, frame.native_top);
+                    match self.call(func, base, Some(instance), depth, top, stack)? {
+                        Some(Activation::Interpreted(next)) => {
+                            let caller = std::mem::replace(&mut frame, next);
+                            callers.push(Activation::Interpreted(caller));
+                        }
+                        Some(native) => {
+                            callers.push(Activation::Interpreted(frame));
+                            return Ok(Some(native));
+                        }
+                        // It has already finished.
+                        None => {}
                     }
                 }
                 None => match callers.pop() {
-                    Some(caller) => frame = caller,
-                    None => {
-                        stack.truncate(results);
-                        return Ok(stack);
-                    }
+                    Some(Activation::Interpreted(caller)) => frame = caller,
+                    other => return Ok(other),
                 },
             }
         }

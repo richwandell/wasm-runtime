@@ -1,5 +1,6 @@
 //! Just enough x86-64 encoding for the baseline compiler. Every memory operand
-//! is a frame slot: `[rbx + slot * 8]`.
+//! is a frame slot, `[rbx + slot * 8]`, or a field of the environment,
+//! `[r15 + offset]`.
 
 #[derive(Clone, Copy)]
 pub(super) enum Reg {
@@ -70,6 +71,19 @@ impl Asm {
         self.bytes(&[0x48, 0xB8]); // mov rax, imm64
         self.bytes(&value.to_le_bytes());
         self.store(dst, Reg::Rax);
+    }
+
+    pub(super) fn env_store_rdi(&mut self, offset: u8) {
+        self.bytes(&[0x49, 0x89, 0x7F, offset]);
+    }
+
+    pub(super) fn env_store_eax(&mut self, offset: u8) {
+        self.bytes(&[0x41, 0x89, 0x47, offset]);
+    }
+
+    pub(super) fn env_constant(&mut self, offset: u8, value: u32) {
+        self.bytes(&[0x41, 0xC7, 0x47, offset]);
+        self.bytes(&value.to_le_bytes());
     }
 
     /// Sets eax to 1 if `cond` holds, else 0.

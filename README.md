@@ -34,9 +34,9 @@ Host functions are created with `Store::host_func` and made importable with
 `Linker::define`.
 
 `--jit` compiles functions to x86-64 machine code before running them. It only
-handles integer arithmetic, control flow, direct calls, globals, loads and
-stores so far, so functions that use floating point maths, division, indirect
-calls and so on are still interpreted.
+handles integer arithmetic, control flow, calls, globals, loads and stores so
+far, so functions that use floating point maths, division and so on are still
+interpreted. Compiled and interpreted functions can call each other.
 
 ```sh
 ./target/release/wasm-runtime --jit --invoke fib fib.wasm 32
@@ -84,9 +84,10 @@ Set `WASM_JIT=1` to run them with the JIT enabled.
 * [ ] WebAssembly 3.0 features (GC, exceptions, tail calls, memory64, ...)
 * [ ] Component model (`wasm32-wasip2`)
 * [ ] JIT
-    * [x] integer arithmetic, control flow, direct calls
+    * [x] integer arithmetic, control flow, `br_table`
     * [x] globals, loads and stores
-    * [ ] division, floats, `memory.grow`, `br_table`, indirect and host calls
+    * [x] direct, indirect and host calls
+    * [ ] division, bit counting, floats, bulk memory, `memory.grow`
 
 # build.sh
 

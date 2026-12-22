@@ -174,6 +174,8 @@ pub struct Store {
     pub(crate) hosts: Vec<HostFunc>,
     /// Created when first needed.
     pub(crate) jit: Option<jit::Context>,
+    /// The value stack, kept between calls.
+    stack: Vec<u64>,
 }
 
 fn link_error<T>(message: String) -> Result<T> {
@@ -243,9 +245,9 @@ impl Store {
         {
             return link_error(format!("arguments do not match {:?}", ty));
         }
-        let stack = args.iter().map(|a| a.to_slot()).collect();
-        let stack = self.run(func, stack)?;
-        Ok(stack.into_iter().zip(&ty.results).map(|(s, t)| Value::from_slot(s, *t)).collect())
+        let slots: Vec<u64> = args.iter().map(|a| a.to_slot()).collect();
+        let results = self.run(func, &slots)?;
+        Ok(results.into_iter().zip(&ty.results).map(|(s, t)| Value::from_slot(s, *t)).collect())
     }
 
     pub fn invoke_export(&mut self, instance: Instance, name: &str, args: &[Value]) -> Result<Vec<Value>> {
